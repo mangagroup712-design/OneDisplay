@@ -1,8 +1,8 @@
-const VERSION = "v9";
+const VERSION = "v11";
 const CACHE = `onedisplay-${VERSION}`;
 const SHELL = [
   "/", "/client.html", "/join.html", "/faq.html", "/404.html",
-  "/css/main.css", "/js/client.js", "/js/join.js", "/js/faq.js", "/js/rtc.js", "/js/pwa.js",
+  "/css/main.css", "/js/client.js", "/js/join.js", "/js/faq.js", "/js/rtc.js", "/js/pwa.js", "/js/control.js",
   "/manifest.json", "/favicon.ico",
 ];
 const RUNTIME_ORIGINS = [

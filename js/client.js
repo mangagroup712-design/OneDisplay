@@ -1,4 +1,5 @@
 import { RTC_CONFIG, tuneSdp, api } from "./rtc.js";
+import { acceptMessageRate, acceptSequence, parseControlMessage } from "./control.js";
 
 const $ = (id) => document.getElementById(id);
 const banner = $("banner");
@@ -37,6 +38,147 @@ async function baseOrigin() {
 
 function updateCount() {
   $("viewer-count").textContent = `視聴者: ${session?.peers.size ?? 0}人`;
+  updateViewerResolutions();
+}
+
+function sendControl(id, message) {
+  const channel = session?.channels.get(id)?.ctrl;
+  if (channel?.readyState === "open") channel.send(JSON.stringify(message));
+}
+
+function currentControlBlockReason() {
+  if (!session?.pinConfigured) return "no-pin";
+  if (!session.controlEnabled) return "disabled";
+  if (stream?.getVideoTracks()[0]?.getSettings().displaySurface !== "monitor") return "not-monitor";
+  return null;
+}
+
+function denyControl(id, reason) {
+  sendControl(id, { t: "control-deny", reason });
+}
+
+function updateControlUi() {
+  const switchInput = $("control-switch");
+  switchInput.disabled = !session?.pinConfigured;
+  switchInput.checked = Boolean(session?.controlEnabled);
+  $("control-hint").textContent = session?.pinConfigured
+    ? "PINを設定した部屋です。許可要求は毎回この画面で確認します。"
+    : "リモート操作を有効にするには、共有を停止してPINを設定し直してください。";
+  $("control-indicator").classList.toggle("hidden", !session?.grants.size);
+  $("control-indicator").textContent = session?.grants.size
+    ? `リモート操作を許可中: ${session.grants.size}台`
+    : "リモート操作は許可されていません";
+  updateViewerResolutions();
+}
+
+function updateViewerResolutions() {
+  const list = $("viewer-resolutions");
+  if (!list) return;
+  list.replaceChildren();
+  for (const [id, info] of session?.viewerInfo ?? []) {
+    const item = document.createElement("li");
+    const viewport = info.viewport;
+    const description = document.createElement("span");
+    if (viewport) {
+      const width = Math.max(2, Math.round(viewport.w * viewport.dpr / 2) * 2);
+      const height = Math.max(2, Math.round(viewport.h * viewport.dpr / 2) * 2);
+      description.textContent = `${id}: ${viewport.w}×${viewport.h} CSS px (${viewport.dpr}x) · 推奨 ${width}×${height} px`;
+    } else {
+      description.textContent = `${id}: 解像度を取得しています`;
+    }
+    item.append(description);
+    if (session?.grants.has(id)) {
+      const button = document.createElement("button");
+      button.className = "secondary";
+      button.type = "button";
+      button.textContent = "操作を停止";
+      button.addEventListener("click", () => revokeViewer(id));
+      item.append(button);
+    }
+    list.append(item);
+  }
+}
+
+function revokeViewer(id) {
+  if (!session) return;
+  session.grants.delete(id);
+  session.pendingRequests.delete(id);
+  sendControl(id, { t: "control-revoke" });
+  if ($("control-dialog").dataset.viewer === id) $("control-dialog").close();
+  updateControlUi();
+}
+
+function revokeAll() {
+  if (!session) return;
+  for (const id of new Set([...session.grants, ...session.pendingRequests])) revokeViewer(id);
+}
+
+function handleControlRequest(id) {
+  const reason = currentControlBlockReason();
+  if (reason) {
+    denyControl(id, reason);
+    return;
+  }
+  if (session.grants.size || session.pendingRequests.size) {
+    denyControl(id, "limit");
+    return;
+  }
+  session.pendingRequests.add(id);
+  $("control-dialog").dataset.viewer = id;
+  $("control-dialog-message").textContent = `閲覧端末「${id}」から操作要求が届きました。相手と共有対象を確認してください。`;
+  $("control-dialog").showModal();
+}
+
+function approveControlRequest(approved) {
+  const dialog = $("control-dialog");
+  const id = dialog.dataset.viewer;
+  dialog.close();
+  delete dialog.dataset.viewer;
+  if (!session || !id) return;
+  session.pendingRequests.delete(id);
+  if (!approved) {
+    denyControl(id, "user-denied");
+    return;
+  }
+  const reason = currentControlBlockReason();
+  if (reason) {
+    denyControl(id, reason);
+    return;
+  }
+  session.grants.add(id);
+  sendControl(id, { t: "control-grant" });
+  sendControl(id, { t: "agent-status", state: "none", detail: "共有側に操作用エージェントがありません" });
+  updateControlUi();
+}
+
+function receiveControlMessage(id, channelName, raw) {
+  if (!session) return;
+  if (channelName === "input-fast" || channelName === "input-reliable") {
+    const state = session.viewerInfo.get(id);
+    if (!state) return;
+    if (!acceptMessageRate(state.limits, channelName)) return;
+  }
+  const message = parseControlMessage(channelName, raw);
+  if (!message) return;
+  const peerState = session.viewerInfo.get(id);
+  if (!peerState) return;
+  if (channelName === "input-fast" || channelName === "input-reliable") {
+    if (channelName === "input-fast" && !acceptSequence(peerState, message.seq)) return;
+    if (!session.grants.has(id) || !session.agentConnected) return;
+    return;
+  }
+  if (message.t === "hello") {
+    peerState.viewport = message.viewport;
+    peerState.caps = message.caps;
+    updateViewerResolutions();
+  } else if (message.t === "viewport") {
+    peerState.viewport = { w: message.w, h: message.h, dpr: message.dpr };
+    updateViewerResolutions();
+  } else if (message.t === "control-request") {
+    handleControlRequest(id);
+  } else if (message.t === "ping") {
+    sendControl(id, { t: "pong", ts: message.ts });
+  }
 }
 
 function send(to, data) {
@@ -102,6 +244,19 @@ async function addViewer(id) {
   removeViewer(id);
   const peer = new RTCPeerConnection(RTC_CONFIG);
   session.peers.set(id, peer);
+  const channels = {
+    ctrl: peer.createDataChannel("ctrl", { ordered: true }),
+    reliable: peer.createDataChannel("input-reliable", { ordered: true }),
+    fast: peer.createDataChannel("input-fast", { ordered: false, maxRetransmits: 0 }),
+  };
+  session.channels.set(id, channels);
+  session.viewerInfo.set(id, { viewport: null, caps: null, limits: {} });
+  channels.ctrl.onmessage = (event) => receiveControlMessage(id, "ctrl", event.data);
+  channels.ctrl.onopen = () => sendControl(id, {
+    t: "agent-status", state: "none", detail: "共有側に操作用エージェントがありません",
+  });
+  channels.reliable.onmessage = (event) => receiveControlMessage(id, "input-reliable", event.data);
+  channels.fast.onmessage = (event) => receiveControlMessage(id, "input-fast", event.data);
   updateCount();
   peer.onicecandidate = (event) => {
     if (event.candidate) send(id, { candidate: event.candidate });
@@ -141,8 +296,11 @@ async function addViewer(id) {
 function removeViewer(id) {
   const peer = session?.peers.get(id);
   if (!peer) return;
+  revokeViewer(id);
   peer.close();
   session.peers.delete(id);
+  session.channels.delete(id);
+  session.viewerInfo.delete(id);
   session.pendingCandidates.delete(id);
   updateCount();
 }
@@ -171,8 +329,7 @@ async function start() {
     stream = await navigator.mediaDevices.getDisplayMedia({
       video: {
         frameRate: { ideal: profile.fps, max: profile.fps },
-        width: { ideal: 3840 },
-        height: { ideal: 2160 },
+        displaySurface: "monitor",
         cursor: "always",
       },
       audio: $("audio-input").checked
@@ -206,7 +363,23 @@ async function start() {
       pendingCandidates: new Map(),
       profile,
       events: null,
+      pinConfigured: Boolean(pin),
+      controlEnabled: false,
+      grants: new Set(),
+      pendingRequests: new Set(),
+      viewerInfo: new Map(),
+      channels: new Map(),
+      agentConnected: false,
+      monitorTimer: 0,
     };
+    updateControlUi();
+    const videoTrack = stream.getVideoTracks()[0];
+    session.monitorTimer = window.setInterval(() => {
+      if (currentControlBlockReason() === "not-monitor" && session.grants.size) revokeAll();
+    }, 500);
+    videoTrack?.addEventListener("configurationchange", () => {
+      if (currentControlBlockReason() === "not-monitor") revokeAll();
+    });
     const url = `${await baseOrigin()}/join.html?room=${info.room}`;
     $("room-code").textContent = info.room.replace(/(\d{3})(\d{3})/, "$1 $2");
     $("join-url").href = url;
@@ -234,8 +407,10 @@ async function start() {
 
 function stop() {
   if (session) {
+    revokeAll();
     const closing = session;
     session = null;
+    window.clearInterval(closing.monitorTimer);
     closing.events?.close();
     closing.peers.forEach((peer) => peer.close());
     navigator.sendBeacon?.(
@@ -251,11 +426,29 @@ function stop() {
   $("transfer-panel").classList.add("hidden");
   $("setup-card").classList.remove("hidden");
   $("start-btn").disabled = false;
+  $("control-switch").checked = false;
+  $("control-switch").disabled = true;
+  $("control-hint").textContent = "操作許可にはPINが必要です。";
+  $("control-indicator").classList.add("hidden");
+  $("viewer-resolutions").replaceChildren();
+  if ($("control-dialog").open) $("control-dialog").close();
   clearBanner();
 }
 
 $("start-btn").addEventListener("click", start);
 $("stop-btn").addEventListener("click", stop);
+$("control-switch").addEventListener("change", () => {
+  if (!session) return;
+  session.controlEnabled = $("control-switch").checked && session.pinConfigured;
+  if (!session.controlEnabled) revokeAll();
+  updateControlUi();
+});
+$("control-approve").addEventListener("click", () => approveControlRequest(true));
+$("control-deny").addEventListener("click", () => approveControlRequest(false));
+$("control-dialog").addEventListener("cancel", (event) => {
+  event.preventDefault();
+  approveControlRequest(false);
+});
 $("copy-btn").addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText($("join-url").href);

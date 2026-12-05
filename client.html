@@ -57,12 +57,28 @@
               <button class="secondary" id="copy-btn" type="button">閲覧リンクをコピー</button>
               <p id="pin-show" class="hint"></p>
               <p id="viewer-count" class="hint"></p>
+              <label class="check">
+                <input id="control-switch" type="checkbox" disabled />
+                リモート操作を許可する
+              </label>
+              <p id="control-hint" class="hint">操作許可にはPINが必要です。</p>
+              <p id="control-indicator" class="control-indicator hidden" role="status">リモート操作が許可されています</p>
+              <h2 class="section-title">閲覧端末の解像度</h2>
+              <ul id="viewer-resolutions" class="viewer-resolutions"></ul>
             </div>
             <video id="preview" class="screen-preview" autoplay muted playsinline></video>
             <button class="secondary" id="stop-btn" type="button">共有を停止</button>
           </section>
           <p id="banner" class="banner hidden" role="status" aria-live="polite"></p>
         </div>
+        <dialog id="control-dialog" class="control-dialog">
+          <h2 class="headline">リモート操作の要求</h2>
+          <p id="control-dialog-message" class="lede"></p>
+          <div class="dialog-actions">
+            <button class="primary" id="control-approve" type="button">この端末の操作を許可</button>
+            <button class="secondary" id="control-deny" type="button">拒否</button>
+          </div>
+        </dialog>
       </main>
       <footer class="site-footer"><p>OneDisplay - Wi-Fi画面共有</p></footer>
       <script src="/js/pwa.js" defer></script>

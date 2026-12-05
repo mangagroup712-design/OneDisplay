@@ -1,0 +1,187 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { chromium } from "playwright";
+import { startServer } from "./helpers/servers.mjs";
+
+const fakeDisplay = () => {
+  const mediaDevices = navigator.mediaDevices;
+  Object.defineProperty(window, "__displaySurface", { value: "monitor", writable: true });
+  Object.defineProperty(mediaDevices, "getDisplayMedia", {
+    configurable: true,
+    value: async () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 640;
+      canvas.height = 360;
+      const context = canvas.getContext("2d");
+      context.fillStyle = "#3973a8";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      const stream = canvas.captureStream(15);
+      const track = stream.getVideoTracks()[0];
+      const original = track.getSettings.bind(track);
+      track.getSettings = () => ({ ...original(), displaySurface: window.__displaySurface });
+      return stream;
+    },
+  });
+  window.__createdChannels = [];
+  window.__incomingDataChannels = [];
+  const peerPrototype = RTCPeerConnection.prototype;
+  const createDataChannel = peerPrototype.createDataChannel;
+  peerPrototype.createDataChannel = function (label, ...args) {
+    const channel = createDataChannel.call(this, label, ...args);
+    window.__createdChannels.push(label);
+    return channel;
+  };
+  const descriptor = Object.getOwnPropertyDescriptor(peerPrototype, "ondatachannel");
+  if (descriptor?.get && descriptor?.set) {
+    Object.defineProperty(peerPrototype, "ondatachannel", {
+      configurable: true,
+      get() { return descriptor.get.call(this); },
+      set(handler) {
+        descriptor.set.call(this, (event) => {
+          window.__incomingDataChannels.push(event.channel);
+          handler?.call(this, event);
+        });
+      },
+    });
+  }
+};
+
+async function startHost(page, baseUrl, pin = "123456") {
+  await page.addInitScript(fakeDisplay);
+  await page.goto(`${baseUrl}/client.html`);
+  if (pin) await page.locator("#pin-input").fill(pin);
+  await page.locator("#start-btn").click();
+  await page.locator("#room-code").waitFor({ state: "visible", timeout: 15_000 });
+  const room = (await page.locator("#room-code").textContent()).replace(/\s/g, "");
+  return room;
+}
+
+async function connectViewer(page, baseUrl, room, pin = "123456") {
+  await page.addInitScript(fakeDisplay);
+  await page.goto(`${baseUrl}/join.html?room=${room}`);
+  await page.locator("#room-input").fill(room);
+  await page.locator("#room-input").blur();
+  if (pin) {
+    await page.locator("#pin-field").waitFor({ state: "visible" });
+    await page.locator("#pin-input").fill(pin);
+  }
+  await page.locator("#join-btn").click();
+  await page.getByText("接続しました").waitFor({ timeout: 20_000 });
+}
+
+test("Chromium connects, negotiates three DataChannels, and enforces host approval", async (t) => {
+  const server = await startServer("node");
+  const browser = await chromium.launch({ headless: true });
+  t.after(async () => {
+    await browser.close();
+    await server.close();
+  });
+  const baseUrl = server.baseUrl.replace("127.0.0.1", "localhost");
+  const host = await browser.newPage();
+  const viewer = await browser.newPage();
+  const pageErrors = [];
+  host.on("pageerror", (error) => pageErrors.push(`共有側: ${error.message}`));
+  viewer.on("pageerror", (error) => pageErrors.push(`閲覧側: ${error.message}`));
+
+  const room = await startHost(host, baseUrl);
+  await connectViewer(viewer, baseUrl, room);
+  await host.waitForFunction(() => document.querySelector("#viewer-resolutions").textContent.includes("推奨"));
+  const labels = await host.evaluate(() => window.__createdChannels);
+  assert.deepEqual(labels, ["ctrl", "input-reliable", "input-fast"]);
+  await viewer.getByText("共有側に操作用エージェントがありません。操作入力は送信されません。").waitFor();
+  await viewer.setViewportSize({ width: 1000, height: 700 });
+  await host.waitForFunction(() => document.querySelector("#viewer-resolutions").textContent.includes("1000×700 CSS px"));
+
+  const inputChannel = await viewer.waitForFunction(() =>
+    window.__incomingDataChannels.find((channel) => channel.label === "input-fast" && channel.readyState === "open"),
+  );
+  await inputChannel.evaluate((channel) => {
+    channel.send(JSON.stringify({ t: "unknown" }));
+    channel.send("x".repeat(1025));
+    channel.send(JSON.stringify({ t: "move", x: 2, y: 0, seq: 1 }));
+  });
+  await host.locator("#viewer-count").waitFor({ state: "visible" });
+
+  await viewer.locator("#control-request-btn").click();
+  await viewer.getByText(/disabled/).waitFor();
+
+  await host.locator("#control-switch").check();
+  await viewer.locator("#control-request-btn").click();
+  await host.locator("#control-dialog").waitFor({ state: "visible" });
+  await host.locator("#control-deny").click();
+  await viewer.getByText(/user-denied/).waitFor();
+
+  await viewer.locator("#control-request-btn").click();
+  await host.locator("#control-dialog").waitFor({ state: "visible" });
+  await host.locator("#control-approve").click();
+  await viewer.getByText("共有側が操作を許可しました。").waitFor();
+  await viewer.getByText("共有側に操作用エージェントがありません。操作入力は送信されません。").waitFor();
+  const reliableChannel = await viewer.waitForFunction(() =>
+    window.__incomingDataChannels.find((channel) => channel.label === "input-reliable" && channel.readyState === "open"),
+  );
+  await reliableChannel.evaluate((channel) => {
+    channel.send(JSON.stringify({ t: "down", btn: 0, x: 0.5, y: 0.5 }));
+    channel.send(JSON.stringify({ t: "up", btn: 0, x: 0.5, y: 0.5 }));
+  });
+  await host.locator(".viewer-resolutions button", { hasText: "操作を停止" }).click();
+  await viewer.getByText("共有側が操作許可を停止しました。").waitFor();
+
+  await host.locator("#control-switch").uncheck();
+  await viewer.locator("#control-request-btn").click();
+  await viewer.getByText(/disabled/).waitFor();
+
+  await host.evaluate(() => { window.__displaySurface = "window"; });
+  await host.locator("#control-switch").check();
+  await viewer.locator("#control-request-btn").click();
+  await viewer.getByText(/not-monitor/).waitFor();
+
+  const otherViewers = [];
+  for (let index = 0; index < 3; index++) {
+    const page = await browser.newPage();
+    page.on("pageerror", (error) => pageErrors.push(`閲覧側: ${error.message}`));
+    otherViewers.push(page);
+    await connectViewer(page, baseUrl, room);
+  }
+  await host.waitForFunction(() => document.querySelector("#viewer-count").textContent.includes("4人"));
+  const capacity = await viewer.evaluate(async (roomCode) => {
+    const response = await fetch("/api/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ room: roomCode, pin: "123456" }),
+    });
+    return response.status;
+  }, room);
+  assert.equal(capacity, 409);
+
+  await viewer.locator("#leave-btn").click();
+  await host.waitForFunction(() => document.querySelector("#viewer-count").textContent.includes("3人"));
+  await viewer.locator("#join-btn").click();
+  await viewer.getByText("接続しました").waitFor({ timeout: 20_000 });
+  await host.waitForFunction(() => document.querySelector("#viewer-count").textContent.includes("4人"));
+  const allLabels = await host.evaluate(() => window.__createdChannels);
+  assert.equal(allLabels.length, 15);
+  assert.deepEqual(pageErrors, []);
+
+  await host.locator("#stop-btn").click();
+  await Promise.all(otherViewers.map((page) => page.close()));
+});
+
+test("PIN-less rooms cannot turn on remote control", async (t) => {
+  const server = await startServer("node");
+  const browser = await chromium.launch({ headless: true });
+  t.after(async () => {
+    await browser.close();
+    await server.close();
+  });
+  const baseUrl = server.baseUrl.replace("127.0.0.1", "localhost");
+  const host = await browser.newPage();
+  const viewer = await browser.newPage();
+  const room = await startHost(host, baseUrl, "");
+  await connectViewer(viewer, baseUrl, room, "");
+
+  assert.equal(await host.locator("#control-switch").isDisabled(), true);
+  await viewer.locator("#control-request-btn").click();
+  await viewer.getByText(/no-pin/).waitFor();
+  assert.equal(await host.locator("#control-dialog").evaluate((dialog) => dialog.open), false);
+  await host.locator("#stop-btn").click();
+});

@@ -1,4 +1,5 @@
 import { RTC_CONFIG, tuneSdp, api } from "./rtc.js";
+import { normalizedVideoPoint } from "./control.js";
 
 const $ = (id) => document.getElementById(id);
 const banner = $("banner");
@@ -9,6 +10,14 @@ let connection = null;
 let remoteStream = null;
 let statsTimer = 0;
 let lastStats = null;
+let wakeLock = null;
+let viewportTimer = 0;
+let resizeObserver = null;
+let controlGranted = false;
+let moveSequence = 0;
+let compositionActive = false;
+let ignoreComposedInput = false;
+const activePointers = new Map();
 
 function showBanner(message, kind = "error") {
   banner.textContent = message;
@@ -21,6 +30,224 @@ function clearBanner() {
 
 function setStatus(message) {
   $("status").textContent = message;
+}
+
+function sendOnChannel(name, message) {
+  const channel = connection?.channels.get(name);
+  if (channel?.readyState === "open") channel.send(JSON.stringify(message));
+}
+
+function sendInput(message, channel = "reliable") {
+  if (!controlGranted) return;
+  sendOnChannel(channel, message);
+}
+
+function viewport() {
+  return {
+    w: Math.max(1, Math.round(window.innerWidth)),
+    h: Math.max(1, Math.round(window.innerHeight)),
+    dpr: Math.max(0.1, Math.min(10, window.devicePixelRatio || 1)),
+  };
+}
+
+function sendViewport() {
+  window.clearTimeout(viewportTimer);
+  viewportTimer = window.setTimeout(() => {
+    if (!connection) return;
+    const size = viewport();
+    if (connection.channels.get("ctrl")?.readyState === "open") {
+      if (!connection.helloSent) {
+        sendOnChannel("ctrl", {
+          t: "hello",
+          v: 1,
+          viewport: size,
+          caps: { touch: "ontouchstart" in window, ime: "oncompositionend" in $("keyboard-input") },
+        });
+        connection.helloSent = true;
+      } else {
+        sendOnChannel("ctrl", { t: "viewport", ...size });
+      }
+    }
+  }, 300);
+}
+
+function requestWakeLock() {
+  if (!connection || wakeLock || !navigator.wakeLock?.request || document.visibilityState !== "visible") return;
+  navigator.wakeLock.request("screen").then((lock) => {
+    wakeLock = lock;
+    lock.addEventListener("release", () => {
+      if (wakeLock === lock) wakeLock = null;
+    }, { once: true });
+  }).catch((error) => console.warn("画面のスリープを抑止できませんでした。", error));
+}
+
+function receiveControlMessage(raw) {
+  if (typeof raw !== "string" || new TextEncoder().encode(raw).byteLength > 1024) return;
+  let message;
+  try {
+    message = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (!message || typeof message !== "object" || typeof message.t !== "string") return;
+  if (message.t === "control-grant") {
+    controlGranted = true;
+    $("control-status").textContent = "共有側が操作を許可しました。";
+    $("keyboard-btn").classList.remove("hidden");
+  } else if (message.t === "control-deny") {
+    controlGranted = false;
+    for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
+    activePointers.clear();
+    $("control-status").textContent = `操作要求は拒否されました (${message.reason || "不明"})。`;
+    $("keyboard-btn").classList.add("hidden");
+  } else if (message.t === "control-revoke") {
+    controlGranted = false;
+    for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
+    activePointers.clear();
+    $("control-status").textContent = "共有側が操作許可を停止しました。";
+    $("keyboard-btn").classList.add("hidden");
+  } else if (message.t === "agent-status") {
+    $("agent-status").textContent = message.state === "none"
+      ? "共有側に操作用エージェントがありません。操作入力は送信されません。"
+      : message.state === "connected"
+        ? "共有側の操作用エージェントに接続しています。"
+        : `操作用エージェントの状態: ${message.detail || message.state}`;
+  } else if (message.t === "ping") {
+    sendOnChannel("ctrl", { t: "pong", ts: message.ts });
+  }
+}
+
+function updateFullscreenUi() {
+  const isFullscreen = document.fullscreenElement === video;
+  $("cursor-btn").classList.toggle("hidden", !isFullscreen);
+  if (!isFullscreen) video.classList.remove("hide-cursor");
+}
+
+function pointerPoint(event) {
+  return normalizedVideoPoint(video, event.clientX, event.clientY);
+}
+
+function sendMove(point) {
+  if (point) sendInput({ t: "move", ...point, seq: moveSequence++ }, "fast");
+}
+
+function releasePointer(pointer) {
+  if (pointer.timer) window.clearTimeout(pointer.timer);
+  if (pointer.multiTouch) return;
+  if (pointer.button !== null && pointer.point) {
+    sendInput({ t: "up", btn: pointer.button, ...pointer.point });
+  } else if (!pointer.moved && pointer.point) {
+    sendInput({ t: "down", btn: 0, ...pointer.point });
+    sendInput({ t: "up", btn: 0, ...pointer.point });
+  }
+}
+
+function installPointerControls() {
+  video.addEventListener("pointerdown", (event) => {
+    if (!controlGranted || !connection) return;
+    const point = pointerPoint(event);
+    if (!point) return;
+    event.preventDefault();
+    video.setPointerCapture?.(event.pointerId);
+    const pointer = {
+      x: event.clientX, y: event.clientY, startX: event.clientX, startY: event.clientY,
+      point, moved: false, multiTouch: false, button: null, timer: 0,
+    };
+    activePointers.set(event.pointerId, pointer);
+    if (event.pointerType === "touch") {
+      if (activePointers.size === 1) {
+        pointer.timer = window.setTimeout(() => {
+          if (!activePointers.has(event.pointerId) || pointer.moved) return;
+          pointer.button = 2;
+          sendInput({ t: "down", btn: 2, ...pointer.point });
+        }, 500);
+      } else {
+        for (const active of activePointers.values()) {
+          window.clearTimeout(active.timer);
+          active.timer = 0;
+          active.multiTouch = true;
+        }
+      }
+    } else {
+      pointer.button = event.button === 2 ? 2 : event.button === 1 ? 1 : 0;
+      sendInput({ t: "down", btn: pointer.button, ...point });
+    }
+  });
+  video.addEventListener("pointermove", (event) => {
+    if (!controlGranted) return;
+    const pointer = activePointers.get(event.pointerId);
+    const point = pointerPoint(event);
+    if (!pointer) {
+      if (event.pointerType !== "touch") sendMove(point);
+      return;
+    }
+    event.preventDefault();
+    if (pointer.multiTouch) {
+      const previous = [...activePointers.values()].reduce((sum, item) => ({ x: sum.x + item.x, y: sum.y + item.y }), { x: 0, y: 0 });
+      pointer.x = event.clientX;
+      pointer.y = event.clientY;
+      const current = [...activePointers.values()].reduce((sum, item) => ({ x: sum.x + item.x, y: sum.y + item.y }), { x: 0, y: 0 });
+      const center = { x: (current.x - previous.x) / activePointers.size, y: (current.y - previous.y) / activePointers.size };
+      const location = pointerPoint(event) || pointer.point;
+      if (activePointers.size >= 2) sendInput({ t: "wheel", dx: center.x, dy: center.y, ...location });
+      return;
+    }
+    pointer.x = event.clientX;
+    pointer.y = event.clientY;
+    if (point) pointer.point = point;
+    if (Math.hypot(event.clientX - pointer.startX, event.clientY - pointer.startY) > 5) pointer.moved = true;
+    if (pointer.moved && pointer.button === null) {
+      window.clearTimeout(pointer.timer);
+      pointer.timer = 0;
+      pointer.button = 0;
+      sendInput({ t: "down", btn: 0, ...pointer.point });
+    }
+    sendMove(pointer.point);
+  });
+  const finish = (event) => {
+    const pointer = activePointers.get(event.pointerId);
+    if (!pointer) return;
+    event.preventDefault();
+    releasePointer(pointer);
+    activePointers.delete(event.pointerId);
+  };
+  video.addEventListener("pointerup", finish);
+  video.addEventListener("pointercancel", finish);
+  video.addEventListener("contextmenu", (event) => event.preventDefault());
+  video.addEventListener("wheel", (event) => {
+    if (!controlGranted) return;
+    const point = pointerPoint(event);
+    if (!point) return;
+    event.preventDefault();
+    sendInput({ t: "wheel", dx: event.deltaX, dy: event.deltaY, ...point });
+  }, { passive: false });
+}
+
+function setupKeyboardInput() {
+  const input = $("keyboard-input");
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing || compositionActive || !controlGranted) return;
+    event.preventDefault();
+    sendInput({ t: "key", code: event.code, down: true });
+  });
+  input.addEventListener("keyup", (event) => {
+    if (event.isComposing || compositionActive || !controlGranted) return;
+    event.preventDefault();
+    sendInput({ t: "key", code: event.code, down: false });
+  });
+  input.addEventListener("compositionstart", () => { compositionActive = true; });
+  input.addEventListener("compositionend", (event) => {
+    compositionActive = false;
+    if (controlGranted && event.data) sendInput({ t: "text", s: event.data.slice(0, 200) });
+    ignoreComposedInput = true;
+    window.setTimeout(() => { ignoreComposedInput = false; }, 100);
+    input.value = "";
+  });
+  input.addEventListener("input", () => {
+    if (!controlGranted || compositionActive || ignoreComposedInput || !input.value) return;
+    sendInput({ t: "text", s: input.value.slice(0, 200) });
+    input.value = "";
+  });
 }
 
 async function checkRoom() {
@@ -128,12 +355,21 @@ async function join() {
       peer: new RTCPeerConnection(RTC_CONFIG),
       events: null,
       pendingCandidates: [],
+      channels: new Map(),
+      helloSent: false,
     };
     const peer = connection.peer;
     peer.onicecandidate = (event) => {
       if (event.candidate) send({ candidate: event.candidate });
     };
     peer.ontrack = (event) => {
+      if ("jitterBufferTarget" in event.receiver) {
+        try {
+          event.receiver.jitterBufferTarget = 0;
+        } catch (error) {
+          console.warn("ジッターバッファの目標値を設定できませんでした。", error);
+        }
+      }
       if (event.streams[0]) {
         remoteStream = event.streams[0];
       } else {
@@ -146,19 +382,38 @@ async function join() {
       video.play().catch(() => {
         showBanner("再生がブロックされました。画面をタップして再生してください。", "ok");
       });
+      requestWakeLock();
+    };
+    peer.ondatachannel = (event) => {
+      const channel = event.channel;
+      if (!["ctrl", "input-reliable", "input-fast"].includes(channel.label)) {
+        channel.close();
+        return;
+      }
+      const key = channel.label === "input-reliable" ? "reliable"
+        : channel.label === "input-fast" ? "fast" : "ctrl";
+      connection.channels.set(key, channel);
+      if (key === "ctrl") {
+        channel.onmessage = (message) => receiveControlMessage(message.data);
+        channel.onopen = sendViewport;
+      }
+      channel.onclose = () => {
+        if (connection?.channels.get(key) === channel) connection.channels.delete(key);
+      };
     };
     peer.onconnectionstatechange = () => {
       if (!connection || connection.peer !== peer) return;
       if (peer.connectionState === "connected") {
         setStatus("接続しました");
         clearBanner();
+        $("control-request-btn").classList.remove("hidden");
         window.clearInterval(statsTimer);
         statsTimer = window.setInterval(updateStats, 1500);
       } else if (peer.connectionState === "disconnected") {
         setStatus("接続が不安定です。再接続しています…");
       } else if (peer.connectionState === "failed") {
         setStatus("接続できませんでした");
-        showBanner("端末間の接続に失敗しました。同じWi-Fiに接続していることを確認してください。");
+        showBanner("端末間の接続に失敗しました。同じWi-Fiと、Wi-Fiの端末間通信が許可されていることを確認してください。mDNS名を使うネットワークや端末隔離では接続できない場合があります。");
       }
     };
 
@@ -180,6 +435,11 @@ async function join() {
     $("join-card").classList.add("hidden");
     $("viewer-panel").classList.remove("hidden");
     setStatus("共有側からの映像を待っています…");
+    if (window.ResizeObserver) {
+      resizeObserver = new ResizeObserver(sendViewport);
+      resizeObserver.observe(video);
+    }
+    sendViewport();
   } catch (error) {
     showBanner(error.message || "部屋に接続できませんでした。");
   } finally {
@@ -192,6 +452,19 @@ function leave(notify = true) {
   statsTimer = 0;
   const current = connection;
   connection = null;
+  controlGranted = false;
+  for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
+  activePointers.clear();
+  resizeObserver?.disconnect();
+  resizeObserver = null;
+  if (wakeLock) {
+    wakeLock.release().catch((error) => console.warn("画面スリープ抑止を解除できませんでした。", error));
+    wakeLock = null;
+  }
+  $("control-request-btn").classList.add("hidden");
+  $("keyboard-btn").classList.add("hidden");
+  $("control-status").textContent = "";
+  $("agent-status").textContent = "操作用エージェントの状態を確認しています。";
   current?.events?.close();
   current?.peer.close();
   if (notify && current) {
@@ -219,6 +492,11 @@ $("room-input").addEventListener("input", () => {
 $("room-input").addEventListener("blur", checkRoom);
 $("join-btn").addEventListener("click", join);
 $("leave-btn").addEventListener("click", () => leave());
+$("control-request-btn").addEventListener("click", () => {
+  sendOnChannel("ctrl", { t: "control-request" });
+  $("control-status").textContent = "共有側の承認を待っています。";
+});
+$("keyboard-btn").addEventListener("click", () => $("keyboard-input").focus());
 $("unmute-btn").addEventListener("click", async () => {
   video.muted = false;
   try {
@@ -232,10 +510,33 @@ $("fs-btn").addEventListener("click", async () => {
   try {
     if (!document.fullscreenElement) await video.requestFullscreen();
     else await document.exitFullscreen();
+    if (navigator.keyboard?.lock) {
+      try {
+        await navigator.keyboard.lock();
+      } catch (error) {
+        console.warn("全画面時のキーボードロックを利用できません。", error);
+      }
+    }
   } catch (error) {
     showBanner(`全画面表示にできませんでした: ${error.message}`);
   }
 });
+document.addEventListener("fullscreenchange", updateFullscreenUi);
+$("cursor-btn").addEventListener("click", () => {
+  video.classList.toggle("hide-cursor");
+  $("cursor-btn").textContent = video.classList.contains("hide-cursor")
+    ? "全画面でカーソルを表示" : "全画面でカーソルを隠す";
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") requestWakeLock();
+  else if (wakeLock) {
+    wakeLock.release().catch((error) => console.warn("画面スリープ抑止を解除できませんでした。", error));
+    wakeLock = null;
+  }
+});
+window.addEventListener("resize", sendViewport);
+installPointerControls();
+setupKeyboardInput();
 window.addEventListener("pagehide", () => leave());
 
 if (params.get("room")) {

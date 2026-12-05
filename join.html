@@ -45,8 +45,14 @@
               <p class="speed-label" id="stats"></p>
             </div>
             <video id="screen" class="screen-view" autoplay playsinline muted></video>
+            <p id="agent-status" class="hint" role="status">操作用エージェントの状態を確認しています。</p>
+            <p id="control-status" class="hint" role="status"></p>
+            <button class="secondary hidden" id="control-request-btn" type="button">リモート操作をリクエスト</button>
+            <button class="secondary hidden" id="keyboard-btn" type="button">キーボードを開く</button>
+            <input id="keyboard-input" class="sr-only" type="text" inputmode="text" autocomplete="off" autocapitalize="off" aria-label="リモート入力用キーボード" />
             <button class="primary hidden" id="unmute-btn" type="button">音声をオンにする</button>
             <button class="secondary" id="fs-btn" type="button">全画面表示</button>
+            <button class="secondary hidden" id="cursor-btn" type="button">全画面でカーソルを隠す</button>
             <button class="secondary" id="leave-btn" type="button">退出</button>
           </section>
           <p id="banner" class="banner hidden" role="status" aria-live="polite"></p>

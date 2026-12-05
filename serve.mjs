@@ -11,7 +11,7 @@ const rootPrefix = `${root}${path.sep}`;
 const port = Number(process.env.PORT || 8080);
 const host = process.env.HOST || "0.0.0.0";
 const securityHeaders = {
-  "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'",
+  "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' ws://127.0.0.1:17655 ws://127.0.0.1:17656 ws://127.0.0.1:17657 ws://127.0.0.1:17658 ws://127.0.0.1:17659 ws://localhost:17655 ws://localhost:17656 ws://localhost:17657 ws://localhost:17658 ws://localhost:17659; font-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'",
   "Permissions-Policy": "camera=(), microphone=(), display-capture=(self)",
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
@@ -70,20 +70,20 @@ async function handleRequest(req, res) {
   }
   const safe = path.relative(root, filePath);
 
-  if (urlPath.endsWith("/") || !path.extname(safe)) {
-    const asIndex = path.join(filePath, "index.html");
-    if (fs.existsSync(asIndex)) {
-      send(res, 200, asIndex);
-      return;
-    }
-    if (!path.extname(safe) && fs.existsSync(`${filePath}.html`)) {
-      send(res, 200, `${filePath}.html`);
-      return;
-    }
+  const segments = urlPath.split("/").filter(Boolean);
+  const safeSegments = segments.every((segment) => segment !== "." && segment !== "..");
+  const isPage = segments.length === 1 && /^[\w.-]+\.html$/i.test(segments[0]);
+  const isStaticAsset = (segments[0] === "css" && /\.css$/i.test(urlPath))
+    || (segments[0] === "js" && /\.js$/i.test(urlPath));
+  const isRootAsset = ["/manifest.json", "/favicon.ico", "/404.png", "/sw.js"].includes(urlPath);
+  if (!safeSegments || !(urlPath === "/" || isPage || isStaticAsset || isRootAsset)) {
+    send(res, 404, path.join(root, "404.html"));
+    return;
   }
 
-  if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-    send(res, 200, filePath);
+  const requestedPath = urlPath === "/" ? path.join(root, "index.html") : filePath;
+  if (fs.existsSync(requestedPath) && fs.statSync(requestedPath).isFile()) {
+    send(res, 200, requestedPath);
     return;
   }
 

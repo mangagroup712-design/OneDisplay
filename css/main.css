@@ -89,7 +89,18 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .check input { accent-color: var(--leaf); }
 .screen-view, .screen-preview { width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #170d20; border-radius: 1rem; }
 .screen-view { max-height: min(52vh, 34rem); }
+.screen-view { touch-action: none; }
 .screen-preview { max-height: min(24vh, 12rem); }
+.section-title { margin: .4rem 0 0; color: var(--moss); font-size: .95rem; }
+.viewer-resolutions { display: grid; gap: .35rem; margin: 0; padding-left: 1.2rem; color: var(--ink); font-size: .85rem; }
+.viewer-resolutions li { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.viewer-resolutions button { padding: .35rem .55rem; font-size: .8rem; }
+.control-indicator { margin: 0; padding: .5rem .7rem; border-radius: .6rem; background: #f8e4ea; color: var(--error); font-weight: 700; }
+.control-dialog { width: min(28rem, calc(100% - 2rem)); border: 1px solid color-mix(in srgb, var(--ink) 18%, transparent); border-radius: 1rem; padding: 1.25rem; color: var(--ink); background: var(--foam); }
+.control-dialog::backdrop { background: rgba(25, 12, 4, .55); }
+.control-dialog .headline { margin-top: 0; }
+.dialog-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.hide-cursor:fullscreen { cursor: none; }
 #join-url { word-break: break-all; font-weight: 600; }
 .room-summary { display: grid; justify-items: start; gap: .55rem; }
 .room-code { font-family: ui-monospace, "Cascadia Code", monospace; font-size: clamp(2rem, 9vw, 2.7rem); letter-spacing: .12em; color: var(--moss); }

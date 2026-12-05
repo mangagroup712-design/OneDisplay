@@ -17,3 +17,6 @@ wrangler.jsonc
 serve.mjs
 signal.mjs
 worker.js
+agent/
+docs/
+tests/

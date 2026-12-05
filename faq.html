@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FAQ — OneDisplay</title>
+    <meta name="description" content="OneDisplayの対応ブラウザー、接続方式、セキュリティについて。" />
+    <meta name="theme-color" content="#f4d878" />
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="stylesheet" href="/css/main.css" />
+    <script type="module" src="/js/faq.js"></script>
+  </head>
+  <body>
+    <div class="page">
+      <header class="site-header">
+        <a class="header-brand" href="/">OneDisplay</a>
+        <nav class="header-nav" aria-label="メインメニュー">
+          <a href="/client.html">共有</a>
+          <a href="/join.html">接続</a>
+          <a href="/faq.html" aria-current="page">FAQ</a>
+        </nav>
+      </header>
+      <main class="hero faq-shell">
+        <div class="transfer-header">
+          <div>
+            <p class="brand small">OneDisplay</p>
+            <h1 class="headline">よくある質問</h1>
+          </div>
+          <a class="back-link" href="/">トップへ</a>
+        </div>
+        <p class="lede">対応環境、接続方式、安全な使い方をご案内します。</p>
+        <section class="faq-list" aria-label="よくある質問一覧">
+          <details class="faq-item">
+            <summary>どのブラウザーで画面共有できますか？</summary>
+            <div class="faq-answer">
+              <p>画面共有APIに対応した最新のデスクトップ版Chrome、Edge、Firefox、macOS Safariが目安です。OS・ブラウザーの版によって差があり、スマートフォン／タブレットでは画面共有を開始できないことがあります。</p>
+              <p>ボタンは必要な機能と安全な接続（HTTPSまたはlocalhost）を検査します。画面共有の許可ダイアログは開かず、音声の対応可否もOSや選んだ画面に左右されます。</p>
+              <button class="secondary" id="check-browser" type="button">このブラウザーを確認</button>
+              <div id="browser-result" class="browser-result hidden" role="status" aria-live="polite"></div>
+              <a class="faq-source" href="https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getDisplayMedia" target="_blank" rel="noopener noreferrer">MDN: getDisplayMedia() の対応状況</a>
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>同じWi-FiなのにP2Pが必要ですか？</summary>
+            <div class="faq-answer">
+              <p>P2Pは端末同士が映像・音声を直接送る方式です。同じWi-Fiなら通常はLAN内を直接流れるため、映像を中継するサーバーは不要です。WebRTCのP2Pは低遅延で、映像をサーバーに預けずに済みます。</p>
+              <p>サーバーは部屋番号、PIN確認、接続情報の交換だけを担当します。現在は外部STUN/TURNサーバーを使わないLAN専用接続です。Wi-Fiの端末間通信が遮断されている場合は接続できません。</p>
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>画面や音声はサーバーに保存されますか？</summary>
+            <div class="faq-answer">
+              <p>映像・音声をサーバーへアップロードしたり保存したりしません。WebRTCで端末間を暗号化して通信し、サーバーは接続の仲介だけを行います。共有は画面共有の許可ダイアログで選んだ範囲に限られます。</p>
+              <p>共有を始める前に、通知や個人情報を隠し、画面全体ではなく必要なウィンドウやタブを選んでください。共有側・閲覧側の「停止／退出」で接続を終了できます。</p>
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>安全に使うには何を確認すればよいですか？</summary>
+            <div class="faq-answer">
+              <ul>
+                <li>LANのIPアドレスでも証明書が信頼されるHTTPSを使い、両方の端末を信頼できる同じWi-Fiに接続してください。</li>
+                <li>共有側で6〜8桁のPINを設定し、部屋番号とPINは招待した人にだけ伝えてください。PINなしでは部屋番号を知る人が接続できます。</li>
+                <li>画面共有の許可を毎回確認し、不要になったら停止してください。信頼できないネットワークでは共有しないでください。</li>
+              </ul>
+              <p>PINの入力は接続元IPごとに試行回数を制限し、同時閲覧は4台までです。</p>
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>HTTPSが必要なのはなぜですか？</summary>
+            <div class="faq-answer">
+              <p>ブラウザーの画面共有APIは安全なコンテキスト（HTTPS、または開発用のlocalhost）でのみ利用できます。LANのIPアドレスをHTTPで開くと動作しません。証明書は共有側・閲覧側の両方で信頼されている必要があります。</p>
+              <a class="faq-source" href="https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts" target="_blank" rel="noopener noreferrer">MDN: 安全なコンテキスト</a>
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>音声が聞こえない／接続できないときは？</summary>
+            <div class="faq-answer">
+              <p>共有ダイアログでタブ音声またはシステム音声を選択し、閲覧側で「音声をオンにする」を押してください。音声共有はブラウザー、OS、共有する画面によって対応が異なります。</p>
+              <p>両方の端末が同じWi-Fiにあり、端末間通信が許可されていること、HTTPS証明書が信頼されていることを確認してください。企業・ゲストWi-Fiでは端末間通信が遮断される場合があります。</p>
+            </div>
+          </details>
+        </section>
+      </main>
+      <footer class="site-footer"><p>OneDisplay - Wi-Fi画面共有</p></footer>
+      <script src="/js/pwa.js" defer></script>
+    </div>
+  </body>
+</html>

@@ -1,0 +1,14 @@
+{
+  "name": "onedisplay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Wi-Fi screen sharing service (WebRTC)",
+  "scripts": {
+    "start": "node serve.mjs",
+    "dev": "node serve.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

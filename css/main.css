@@ -91,8 +91,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .screen-view { max-height: min(52vh, 34rem); }
 .screen-view { touch-action: none; }
 .screen-stage { display: grid; gap: .45rem; }
-.screen-viewport { width: 100%; aspect-ratio: 16 / 9; overflow: auto; overscroll-behavior: contain; background: #170d20; border-radius: 1rem; }
-.screen-viewport .screen-view { max-height: none; aspect-ratio: auto; height: 100%; transform-origin: top left; }
+.screen-viewport { width: 100%; aspect-ratio: 16 / 9; overflow: auto; overscroll-behavior: contain; background: #170d20; border-radius: 1rem; touch-action: none; }
+.screen-viewport .screen-view { width: 100%; max-height: none; aspect-ratio: auto; height: 100%; transform-origin: top left; }
 .zoom-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .35rem; }
 .icon-button { min-height: 2.4rem; background: color-mix(in srgb, white 70%, transparent); color: var(--ink); border: 1.5px solid color-mix(in srgb, var(--ink) 16%, transparent); }
 .special-keybar { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: .25rem; }
@@ -155,15 +155,33 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 }
 
 @media (orientation: portrait) and (max-width: 640px) {
-  .reader-shell { width: 100%; max-height: 100svh; overflow: hidden; }
+  .reader-shell { width: 100%; height: calc(100svh - 3.8rem); max-height: calc(100svh - 3.8rem); justify-content: flex-start; overflow: hidden; padding-block: .25rem; }
+  .page.viewer-active .site-header,
+  .page.viewer-active .site-footer { display: none; }
+  .page.viewer-active .reader-shell { width: 100%; height: 100svh; max-height: 100svh; padding: .35rem .25rem; }
   .reader-shell .transfer-header,
   .reader-shell > .lede { display: none; }
-  .reader-card { height: calc(100svh - 3.5rem); }
-  #viewer-panel { height: 100%; grid-template-rows: auto auto minmax(18svh, 32svh) auto auto auto minmax(17svh, 1fr) auto; gap: .35rem; }
-  .camera-overlay { min-height: 2.2rem; }
-  .screen-stage { min-height: 18svh; }
-  .screen-viewport { height: 28svh; aspect-ratio: auto; }
-  .special-keybar { position: sticky; bottom: 0; z-index: 5; background: var(--foam); border-radius: .65rem; }
-  .touchpad { min-height: 17svh; }
-  #leave-btn, #fs-btn, #unmute-btn { min-height: 2.6rem; }
+  .reader-card { height: 100%; }
+  .reader-shell #join-card { width: min(360px, calc(100% - 1.5rem)); margin: clamp(4rem, 12svh, 8rem) auto 0; gap: .65rem; padding: .5rem 0; }
+  .reader-shell #join-card .pin-field { gap: .25rem; }
+  .reader-shell #join-card .pin-field input { height: 44px; min-height: 44px; padding: .55rem .75rem; letter-spacing: .08em; }
+  .reader-shell #join-card #join-btn { height: 44px; min-height: 44px; padding: .55rem 1rem; }
+  #viewer-panel { height: 100%; min-height: 0; grid-template-columns: 1fr 56px; grid-template-rows: 1.65rem minmax(18svh, 32svh) 42px minmax(4rem, 1fr) 56px; gap: .35rem; align-content: stretch; }
+  .camera-overlay { grid-column: 1 / -1; grid-row: 1; min-height: 1.65rem; grid-template-columns: 1fr auto; align-items: center; }
+  .camera-overlay strong { font-size: .78rem; }
+  .camera-overlay .speed-label { margin: 0; }
+  #agent-status, #control-status { display: none; }
+  #control-request-btn { grid-column: 1 / -1; grid-row: 5; min-height: 38px; padding: .45rem .75rem; align-self: end; }
+  .screen-stage { grid-column: 1 / -1; grid-row: 2; min-height: 18svh; align-content: start; }
+  .screen-viewport { height: clamp(15rem, 29svh, 22rem); aspect-ratio: auto; border-radius: .55rem; }
+  .zoom-controls { display: none; }
+  .special-keybar { grid-column: 1 / -1; grid-row: 3; position: relative; z-index: 5; display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: .25rem; min-height: 42px; }
+  .special-key { min-height: 40px; border-radius: .3rem; padding: .2rem; border-width: 2px; font-size: .88rem; font-weight: 700; }
+  .touchpad { grid-column: 1 / -1; grid-row: 4; min-height: 0; height: 100%; grid-template-rows: 1fr; padding: 0; border: 0; border-radius: 0; background: transparent; }
+  .touchpad > span { display: none; }
+  .touchpad-buttons { display: none; }
+  #keyboard-btn { grid-column: 2; grid-row: 5; width: 56px; height: 56px; min-height: 56px; justify-self: end; align-self: end; padding: 0; border-radius: .5rem; font-size: 0; }
+  #keyboard-btn::before { content: "⌨"; font-size: 25px; line-height: 1; }
+  #leave-btn { grid-column: 1; grid-row: 5; min-height: 56px; justify-self: start; align-self: end; padding: .45rem 1rem; }
+  #fs-btn, #cursor-btn, #unmute-btn { display: none !important; }
 }

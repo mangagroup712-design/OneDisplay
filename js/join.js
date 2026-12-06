@@ -26,6 +26,9 @@ function releaseLatchedSpecialKeys() {
   for (const code of latchedSpecialKeys) sendInput({ t: "key", code, down: false });
   latchedSpecialKeys.clear();
   for (const button of document.querySelectorAll(".special-key")) button.classList.remove("active");
+  zoomScale = 1;
+  video.style.width = "100%";
+  video.style.height = "100%";
 }
 
 function showBanner(message, kind = "error") {
@@ -105,6 +108,7 @@ function receiveControlMessage(raw) {
     $("keyboard-btn").classList.remove("hidden");
     $("special-keybar").classList.remove("hidden");
     $("touchpad").classList.remove("hidden");
+    $("control-request-btn").classList.add("hidden");
   } else if (message.t === "control-deny") {
     releaseLatchedSpecialKeys();
     controlGranted = false;
@@ -114,6 +118,7 @@ function receiveControlMessage(raw) {
     $("keyboard-btn").classList.add("hidden");
     $("special-keybar").classList.add("hidden");
     $("touchpad").classList.add("hidden");
+    $("control-request-btn").classList.remove("hidden");
   } else if (message.t === "control-revoke") {
     releaseLatchedSpecialKeys();
     controlGranted = false;
@@ -123,6 +128,7 @@ function receiveControlMessage(raw) {
     $("keyboard-btn").classList.add("hidden");
     $("special-keybar").classList.add("hidden");
     $("touchpad").classList.add("hidden");
+    $("control-request-btn").classList.remove("hidden");
   } else if (message.t === "agent-status") {
     $("agent-status").textContent = message.state === "none"
       ? "共有側に操作用エージェントがありません。操作入力は送信されません。"
@@ -278,8 +284,50 @@ function setupKeyboardInput() {
 
 function setZoom(nextScale) {
   zoomScale = Math.max(1, Math.min(4, nextScale));
-  video.style.transform = zoomScale === 1 ? "none" : `scale(${zoomScale})`;
+  video.style.width = `${zoomScale * 100}%`;
+  video.style.height = "100%";
   $("zoom-fit").textContent = zoomScale === 1 ? "1:1" : `${zoomScale.toFixed(1)}×`;
+}
+
+function setupPinchZoom() {
+  const viewport = $("screen-stage").querySelector(".screen-viewport");
+  const pointers = new Map();
+  let startDistance = 0;
+  let startScale = 1;
+
+  const distance = () => {
+    const items = [...pointers.values()];
+    if (items.length < 2) return 0;
+    return Math.hypot(items[0].x - items[1].x, items[0].y - items[1].y);
+  };
+
+  viewport.addEventListener("pointerdown", (event) => {
+    if (event.pointerType !== "touch") return;
+    event.preventDefault();
+    try { viewport.setPointerCapture?.(event.pointerId); } catch {}
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pointers.size === 2) {
+      startDistance = distance();
+      startScale = zoomScale;
+    }
+  });
+  viewport.addEventListener("pointermove", (event) => {
+    if (!pointers.has(event.pointerId)) return;
+    event.preventDefault();
+    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pointers.size === 2 && startDistance > 0) {
+      setZoom(startScale * (distance() / startDistance));
+    }
+  });
+  const finish = (event) => {
+    pointers.delete(event.pointerId);
+    if (pointers.size < 2) {
+      startDistance = 0;
+    }
+  };
+  viewport.addEventListener("pointerup", finish);
+  viewport.addEventListener("pointercancel", finish);
+  viewport.addEventListener("contextmenu", (event) => event.preventDefault());
 }
 
 function setupViewerControls() {
@@ -312,6 +360,7 @@ function setupViewerControls() {
     sendInput({ t: "down", btn: 2, x: 0.5, y: 0.5 });
     sendInput({ t: "up", btn: 2, x: 0.5, y: 0.5 });
   });
+  setupPinchZoom();
 }
 
 async function checkRoom() {
@@ -498,6 +547,7 @@ async function join() {
 
     $("join-card").classList.add("hidden");
     $("viewer-panel").classList.remove("hidden");
+    document.querySelector(".page")?.classList.add("viewer-active");
     setStatus("共有側からの映像を待っています…");
     if (window.ResizeObserver) {
       resizeObserver = new ResizeObserver(sendViewport);
@@ -549,6 +599,7 @@ function leave(notify = true) {
   $("unmute-btn").classList.add("hidden");
   $("viewer-panel").classList.add("hidden");
   $("join-card").classList.remove("hidden");
+  document.querySelector(".page")?.classList.remove("viewer-active");
   $("stats").textContent = "";
   lastStats = null;
   if (notify) clearBanner();

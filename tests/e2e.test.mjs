@@ -89,6 +89,16 @@ test("Chromium connects, negotiates three DataChannels, and enforces host approv
   const labels = await host.evaluate(() => window.__createdChannels);
   assert.deepEqual(labels, ["ctrl", "input-reliable", "input-fast"]);
   await viewer.getByText("共有側に操作用エージェントがありません。操作入力は送信されません。").waitFor();
+  await viewer.setViewportSize({ width: 390, height: 844 });
+  await viewer.waitForFunction(() => getComputedStyle(document.querySelector(".zoom-controls")).display === "none");
+  await viewer.evaluate(() => {
+    const viewport = document.querySelector(".screen-viewport");
+    viewport.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 1, pointerType: "touch", clientX: 100, clientY: 200, bubbles: true }));
+    viewport.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 2, pointerType: "touch", clientX: 180, clientY: 200, bubbles: true }));
+    viewport.dispatchEvent(new PointerEvent("pointermove", { pointerId: 2, pointerType: "touch", clientX: 260, clientY: 200, bubbles: true }));
+  });
+  const pinchScale = await viewer.locator("#screen").evaluate((video) => video.style.width);
+  assert.notEqual(pinchScale, "100%");
   await viewer.setViewportSize({ width: 1000, height: 700 });
   await host.waitForFunction(() => document.querySelector("#viewer-resolutions").textContent.includes("1000×700 CSS px"));
 

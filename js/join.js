@@ -224,7 +224,8 @@ function installPointerControls() {
       const current = [...activePointers.values()].reduce((sum, item) => ({ x: sum.x + item.x, y: sum.y + item.y }), { x: 0, y: 0 });
       const center = { x: (current.x - previous.x) / activePointers.size, y: (current.y - previous.y) / activePointers.size };
       const location = touchpadPoint(event) || pointer.point;
-      if (activePointers.size >= 2) sendInput({ t: "wheel", dx: center.x, dy: center.y, ...location });
+      // 指の動きと逆向きに、内容が動く(ナチュラルスクロール)ので符号を反転して送る
+      if (activePointers.size >= 2) sendInput({ t: "wheel", dx: -center.x, dy: -center.y, ...location });
       return;
     }
     pointer.x = event.clientX;

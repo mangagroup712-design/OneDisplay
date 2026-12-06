@@ -139,6 +139,7 @@ function startServer(port) {
     const rate = { move: [], input: [] };
     const seqByViewer = new Map();
     ws.on("message", (raw) => {
+      try {
       if (raw.length > 1024) return;
       let message;
       try { message = JSON.parse(raw.toString("utf8")); } catch { return; }
@@ -206,7 +207,7 @@ function startServer(port) {
           windows?.sendUnicode(message.m.s);
         }
       } else if (message.t === "list-displays") {
-        send(ws, { t: "displays", list: windows?.listDisplays() || [] });
+        send(ws, { t: "displays", list: windows?.listDisplays({ fresh: true }) || [] });
       } else if (message.t === "set-target") {
         const displays = windows?.listDisplays() || [];
         targetDisplay = displays.find((display) => display.id === message.id) || null;
@@ -223,6 +224,10 @@ function startServer(port) {
         send(ws, { t: "resized", w: result.w, h: result.h, exact: result.exact });
       } else if (message.t === "panic") {
         panic();
+      }
+      } catch (error) {
+        // 1件の失敗でエージェント全体が落ちないようにする
+        console.error("メッセージの処理に失敗しました:", error?.message ?? error);
       }
     });
     ws.on("close", () => {
@@ -261,7 +266,7 @@ if (process.platform === "win32") {
 }
 setInterval(syncTrayControl, 1000);
 setInterval(() => {
-  if (!process.platform === "win32") return;
+  if (process.platform !== "win32") return;
   const control = readJson(controlFile, {});
   if (control.panic === true) panic();
 }, 100).unref();

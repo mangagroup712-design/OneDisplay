@@ -92,85 +92,69 @@ export function virtualDesktopBounds() {
   return { left, top, width, height };
 }
 
-export function listDisplays() {
-  const script = "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | ForEach-Object { [PSCustomObject]@{ id=$_.DeviceName; name=$_.DeviceName; x=$_.Bounds.X; y=$_.Bounds.Y; w=$_.Bounds.Width; h=$_.Bounds.Height; dpi=96; virtual=$false; primary=$_.Primary } } | ConvertTo-Json -Compress";
-  const result = spawnSync("powershell.exe", ["-NoProfile", "-Command", script], { encoding: "utf8", windowsHide: true });
-  if (result.status !== 0 || !result.stdout) return [];
-  try {
-    const parsed = JSON.parse(result.stdout);
-    return (Array.isArray(parsed) ? parsed : [parsed]).map((display) => ({
-      ...display,
-      virtual: /virtual|idd/i.test(`${display.id} ${display.name}`),
-    }));
-  } catch {
-    return [];
+// ── 入力の注入 ──────────────────────────────────────────────
+// koffi は INPUT 構造体の「JSオブジェクトの配列」をそのまま SendInput に渡せる。
+// (koffi.decode() は読み出し専用なので、構造体を作る用途には使えない)
+let lastInjectWarning = 0;
+function inject(inputs) {
+  if (!inputs.length) return 0;
+  const sent = SendInput(inputs.length, inputs, koffi.sizeof(INPUT));
+  if (sent !== inputs.length && Date.now() - lastInjectWarning > 5000) {
+    lastInjectWarning = Date.now();
+    console.warn(`SendInput が ${sent}/${inputs.length} 件しか受理されませんでした。管理者権限のウィンドウやUAC画面には入力できません。`);
   }
+  return sent;
 }
 
-export function resizeDisplay(deviceName, width, height) {
-  const mode = koffi.alloc(DEVMODEW);
-  mode.dmSize = DEVMODEW.size;
-  mode.dmDeviceName = Array.from(deviceName).concat(Array(32 - deviceName.length).fill("\0"));
-  if (!EnumDisplaySettingsExW(deviceName, 0xffffffff, mode, 0)) return { exact: false, w: 0, h: 0 };
-  mode.dmPelsWidth = width;
-  mode.dmPelsHeight = height;
-  mode.dmFields = 0x00180000 | 0x00080000 | 0x00100000;
-  const testResult = ChangeDisplaySettingsExW(deviceName, mode, null, 0x00000002, null);
-  if (testResult !== 0) return { exact: false, w: width, h: height };
-  const applyResult = ChangeDisplaySettingsExW(deviceName, mode, null, 0x00000001, null);
-  if (applyResult !== 0) return { exact: false, w: width, h: height };
-  return { exact: true, w: width, h: height };
-}
+const mouseInput = (dx, dy, mouseData, dwFlags) => ({
+  type: 0,
+  data: { mi: { dx, dy, mouseData, dwFlags, time: 0, dwExtraInfo: 0 } },
+});
+const keyInput = (wVk, wScan, dwFlags) => ({
+  type: 1,
+  data: { ki: { wVk, wScan, dwFlags, time: 0, dwExtraInfo: 0 } },
+});
 
 export function moveMouse(point) {
-  const input = koffi.alloc(INPUT, 1);
-  koffi.decode(input, INPUT, {
-    type: 0,
-    data: { mi: { dx: point.x65535, dy: point.y65535, mouseData: 0,
-      dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, time: 0, dwExtraInfo: 0 } },
-  });
-  SendInput(1, input, INPUT.size);
+  return inject([mouseInput(point.x65535, point.y65535, 0,
+    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
 }
 
 export function mouseButton(button, down) {
-  let flag = 0;
-  if (button === 0) flag = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
-  if (button === 1) flag = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
-  if (button === 2) flag = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
-  if (!flag) return;
-  const input = koffi.alloc(INPUT, 1);
-  koffi.decode(input, INPUT, { type: 0, data: { mi: { dx: 0, dy: 0, mouseData: 0,
-    dwFlags: flag, time: 0, dwExtraInfo: 0 } } });
-  SendInput(1, input, INPUT.size);
+  const flags = {
+    0: [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP],
+    1: [MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP],
+    2: [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP],
+  }[button];
+  if (!flags) return 0;
+  return inject([mouseInput(0, 0, 0, down ? flags[0] : flags[1])]);
 }
+
+// ブラウザの deltaY は「下へスクロール」が正、Windows のホイールは「奥へ回す(上スクロール)」が正。
+// そのため縦方向は符号を反転する。横方向は、どちらも「右」が正なので反転しない。
+// ブラウザの1ノッチ(約100px)を Windows の1ノッチ(120)へ換算し、1回あたり±30ノッチに制限する。
+const WHEEL_LIMIT = 120 * 30;
+const wheelUnits = (value) => Math.max(-WHEEL_LIMIT, Math.min(WHEEL_LIMIT, Math.round(value * 1.2)));
 
 export function mouseWheel(dx, dy) {
   const inputs = [];
-  if (dy !== 0) inputs.push({ type: 0, data: { mi: { dx: 0, dy: 0, mouseData: (dy * 120) >>> 0,
-    dwFlags: MOUSEEVENTF_WHEEL, time: 0, dwExtraInfo: 0 } } });
-  if (dx !== 0) inputs.push({ type: 0, data: { mi: { dx: 0, dy: 0, mouseData: (dx * 120) >>> 0,
-    dwFlags: MOUSEEVENTF_HWHEEL, time: 0, dwExtraInfo: 0 } } });
-  if (!inputs.length) return;
-  const input = koffi.alloc(INPUT, inputs.length);
-  for (let i = 0; i < inputs.length; i++) koffi.decode(input[i], INPUT, inputs[i]);
-  SendInput(inputs.length, input, INPUT.size);
+  const vertical = wheelUnits(-dy);
+  const horizontal = wheelUnits(dx);
+  if (vertical !== 0) inputs.push(mouseInput(0, 0, vertical >>> 0, MOUSEEVENTF_WHEEL));
+  if (horizontal !== 0) inputs.push(mouseInput(0, 0, horizontal >>> 0, MOUSEEVENTF_HWHEEL));
+  return inject(inputs);
 }
 
 export function sendKey(scanCode, down) {
-  if (!Number.isInteger(scanCode)) return;
+  if (!Number.isInteger(scanCode)) return 0;
   const extended = scanCode > 0xFF;
   const scan = scanCode & 0xFF;
-  const input = koffi.alloc(INPUT, 1);
-  koffi.decode(input, INPUT, {
-    type: 1,
-    data: { ki: { wVk: 0, wScan: scan, dwFlags: KEYEVENTF_SCANCODE | (extended ? KEYEVENTF_EXTENDEDKEY : 0) | (down ? 0 : KEYEVENTF_KEYUP),
-      time: 0, dwExtraInfo: 0 } },
-  });
-  SendInput(1, input, INPUT.size);
+  const flags = KEYEVENTF_SCANCODE | (extended ? KEYEVENTF_EXTENDEDKEY : 0) | (down ? 0 : KEYEVENTF_KEYUP);
+  return inject([keyInput(0, scan, flags)]);
 }
 
 export function sendUnicode(text) {
-  if (typeof text !== "string" || !text.length) return;
+  if (typeof text !== "string" || !text.length) return 0;
   const units = Array.from(text).flatMap((character) => {
     const code = character.codePointAt(0);
     if (code <= 0xffff) return [code];
@@ -179,13 +163,57 @@ export function sendUnicode(text) {
   }).slice(0, 200);
   const inputs = [];
   for (const unit of units) {
-    inputs.push({ type: 1, data: { ki: { wVk: 0, wScan: unit,
-      dwFlags: KEYEVENTF_UNICODE, time: 0, dwExtraInfo: 0 } } });
-    inputs.push({ type: 1, data: { ki: { wVk: 0, wScan: unit,
-      dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 } } });
+    inputs.push(keyInput(0, unit, KEYEVENTF_UNICODE));
+    inputs.push(keyInput(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
   }
-  if (!inputs.length) return;
-  const input = koffi.alloc(INPUT, inputs.length);
-  for (let i = 0; i < inputs.length; i++) koffi.decode(input[i], INPUT, inputs[i]);
-  SendInput(inputs.length, input, INPUT.size);
+  return inject(inputs);
+}
+
+// ── モニター一覧 ─────────────────────────────────────────────
+// PowerShell は既定ではDPI非対応で、表示スケールが100%以外だと Screen.Bounds が縮んだ値になる。
+// そのため SetProcessDPIAware を呼んでから取得し、エージェント(DPI対応)と同じ座標系にそろえる。
+const DISPLAY_SCRIPT = [
+  "Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public static class OdDpi { [DllImport(\"user32.dll\")] public static extern bool SetProcessDPIAware(); }'",
+  "[void][OdDpi]::SetProcessDPIAware()",
+  "Add-Type -AssemblyName System.Windows.Forms",
+  "[System.Windows.Forms.Screen]::AllScreens | ForEach-Object { [PSCustomObject]@{ id=$_.DeviceName; name=$_.DeviceName; x=$_.Bounds.X; y=$_.Bounds.Y; w=$_.Bounds.Width; h=$_.Bounds.Height; dpi=96; primary=$_.Primary } } | ConvertTo-Json -Compress",
+].join("; ");
+
+let displayCache = { at: 0, list: [] };
+
+// PowerShell が使えないときの代わり。主モニターは常に(0,0)から始まる。
+function primaryFallback() {
+  return [{
+    id: "PRIMARY", name: "主モニター", x: 0, y: 0,
+    w: GetSystemMetrics(0), h: GetSystemMetrics(1), dpi: 96, virtual: false, primary: true,
+  }];
+}
+
+export function listDisplays({ fresh = false } = {}) {
+  if (!fresh && displayCache.list.length && Date.now() - displayCache.at < 5000) return displayCache.list;
+  let list = [];
+  try {
+    const result = spawnSync("powershell.exe", [
+      "-NoProfile", "-NonInteractive", "-EncodedCommand",
+      Buffer.from(DISPLAY_SCRIPT, "utf16le").toString("base64"),
+    ], { encoding: "utf8", windowsHide: true, timeout: 15000 });
+    if (result.status === 0 && result.stdout) {
+      const parsed = JSON.parse(result.stdout);
+      list = (Array.isArray(parsed) ? parsed : [parsed]).map((display) => ({
+        ...display,
+        virtual: /virtual|idd/i.test(`${display.id} ${display.name}`),
+      }));
+    }
+  } catch {}
+  if (!list.length) {
+    console.warn("モニター一覧をPowerShellから取得できなかったため、主モニターだけを使います。");
+    list = primaryFallback();
+  }
+  displayCache = { at: Date.now(), list };
+  return list;
+}
+
+// 解像度の変更は今回のスコープ外(未実装)。
+export function resizeDisplay(deviceName, width, height) {
+  return { exact: false, w: width, h: height };
 }

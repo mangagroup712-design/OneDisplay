@@ -1,4 +1,4 @@
-param([string]$Code)
+﻿param([string]$Code)
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing

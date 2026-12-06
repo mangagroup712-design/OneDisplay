@@ -1,4 +1,4 @@
-Add-Type -AssemblyName System.Windows.Forms
+﻿Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 $controlFile = Join-Path $env:TEMP "onedisplay-agent-control.json"
@@ -24,17 +24,40 @@ $panic.Add_Click({
   '{"enable":false,"panic":true}' | Set-Content -Encoding UTF8 -Path $controlFile
   $notify.ShowBalloonTip(3000, "OneDisplay", "緊急停止しました。すべての入力を解除しました。", [System.Windows.Forms.ToolTipIcon]::Warning)
 })
-$exit.Add_Click({ $notify.Visible = $false; [System.Windows.Forms.Application]::Exit() })
+$exit.Add_Click({
+  $notify.Visible = $false
+  [System.Windows.Forms.Application]::Exit()
+})
 $notify.ContextMenuStrip = $menu
 
-$notify.Add_Click({ $menu.Show([System.Windows.Forms.Cursor]::Position) })
+# 左クリックでも同じメニューを出す(右クリックは ContextMenuStrip が自動で出す)
+$showMenu = [System.Windows.Forms.NotifyIcon].GetMethod("ShowContextMenu", [System.Reflection.BindingFlags]"Instance,NonPublic")
+$notify.Add_MouseUp({
+  param($sender, $e)
+  if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { $showMenu.Invoke($notify, $null) }
+})
 
-while ($true) {
-  if (Test-Path $stateFile) {
-    try {
+# 状態の表示と、エージェントが終了したときの自動終了。
+# ※ WinForms のイベント(メニューのクリックなど)は、メッセージループ(Application.Run)が回っていないと
+#    処理されない。Start-Sleep のループでは、メニューが一切反応しなくなる。
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 1000
+$timer.Add_Tick({
+  try {
+    if (Test-Path $stateFile) {
+      $age = ((Get-Date) - (Get-Item $stateFile).LastWriteTime).TotalSeconds
+      if ($age -gt 15) {
+        $notify.Visible = $false
+        [System.Windows.Forms.Application]::Exit()
+        return
+      }
       $state = Get-Content $stateFile -Raw | ConvertFrom-Json
       $notify.Text = "OneDisplay: " + $(if ($state.controlEnabled) { "操作許可中" } else { "操作停止中" })
-    } catch {}
-  }
-  Start-Sleep -Milliseconds 500
-}
+    }
+  } catch {}
+})
+$timer.Start()
+
+[System.Windows.Forms.Application]::Run()
+$timer.Dispose()
+$notify.Dispose()

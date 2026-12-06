@@ -44,12 +44,36 @@
               <strong id="status" role="status">接続しています…</strong>
               <p class="speed-label" id="stats"></p>
             </div>
-            <video id="screen" class="screen-view" autoplay playsinline muted></video>
+            <div id="screen-stage" class="screen-stage">
+              <div class="screen-viewport">
+                <video id="screen" class="screen-view" autoplay playsinline muted></video>
+              </div>
+              <div class="zoom-controls" aria-label="画面拡大縮小">
+                <button id="zoom-out" class="icon-button" type="button" aria-label="縮小">−</button>
+                <button id="zoom-fit" class="icon-button" type="button" aria-label="画面に合わせる">1:1</button>
+                <button id="zoom-in" class="icon-button" type="button" aria-label="拡大">＋</button>
+              </div>
+            </div>
             <p id="agent-status" class="hint" role="status">操作用エージェントの状態を確認しています。</p>
             <p id="control-status" class="hint" role="status"></p>
             <button class="secondary hidden" id="control-request-btn" type="button">リモート操作をリクエスト</button>
+            <div id="special-keybar" class="special-keybar hidden" aria-label="特殊キー">
+              <button type="button" class="special-key" data-code="ControlLeft">Ctrl</button>
+              <button type="button" class="special-key" data-code="AltLeft">Alt</button>
+              <button type="button" class="special-key" data-code="ShiftLeft">Shift</button>
+              <button type="button" class="special-key" data-code="MetaLeft">Win</button>
+              <button type="button" class="special-key" data-code="Escape">Esc</button>
+              <button type="button" class="special-key" data-code="Tab">Tab</button>
+            </div>
             <button class="secondary hidden" id="keyboard-btn" type="button">キーボードを開く</button>
             <input id="keyboard-input" class="sr-only" type="text" inputmode="text" autocomplete="off" autocapitalize="off" aria-label="リモート入力用キーボード" />
+            <div id="touchpad" class="touchpad hidden" role="application" aria-label="マウスパッド">
+              <span>タップ＝クリック / 長押し＝右クリック / 2本指スクロール</span>
+              <div class="touchpad-buttons">
+                <button id="mouse-left" type="button">左クリック</button>
+                <button id="mouse-right" type="button">右クリック</button>
+              </div>
+            </div>
             <button class="primary hidden" id="unmute-btn" type="button">音声をオンにする</button>
             <button class="secondary" id="fs-btn" type="button">全画面表示</button>
             <button class="secondary hidden" id="cursor-btn" type="button">全画面でカーソルを隠す</button>

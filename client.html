@@ -63,6 +63,20 @@
               </label>
               <p id="control-hint" class="hint">操作許可にはPINが必要です。</p>
               <p id="control-indicator" class="control-indicator hidden" role="status">リモート操作が許可されています</p>
+              <p id="agent-status" class="hint" role="status">ネイティブエージェントを確認しています。</p>
+              <button id="agent-pair-btn" class="secondary hidden" type="button">エージェントとペアリング</button>
+              <dialog id="agent-dialog" class="control-dialog">
+                <h2 class="headline">エージェントとペアリング</h2>
+                <p class="lede">エージェント画面に表示された6桁コードを入力してください。</p>
+                <label class="pin-field" for="agent-code-input">
+                  ペアリングコード
+                  <input id="agent-code-input" type="text" inputmode="numeric" maxlength="6" pattern="[0-9]*" autocomplete="one-time-code" />
+                </label>
+                <div class="dialog-actions">
+                  <button id="agent-pair-submit" class="primary" type="button">接続</button>
+                  <button id="agent-pair-cancel" class="secondary" type="button">キャンセル</button>
+                </div>
+              </dialog>
               <h2 class="section-title">閲覧端末の解像度</h2>
               <ul id="viewer-resolutions" class="viewer-resolutions"></ul>
             </div>

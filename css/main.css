@@ -90,6 +90,18 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .screen-view, .screen-preview { width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #170d20; border-radius: 1rem; }
 .screen-view { max-height: min(52vh, 34rem); }
 .screen-view { touch-action: none; }
+.screen-stage { display: grid; gap: .45rem; }
+.screen-viewport { width: 100%; aspect-ratio: 16 / 9; overflow: auto; overscroll-behavior: contain; background: #170d20; border-radius: 1rem; }
+.screen-viewport .screen-view { max-height: none; aspect-ratio: auto; height: 100%; transform-origin: top left; }
+.zoom-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .35rem; }
+.icon-button { min-height: 2.4rem; background: color-mix(in srgb, white 70%, transparent); color: var(--ink); border: 1.5px solid color-mix(in srgb, var(--ink) 16%, transparent); }
+.special-keybar { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: .25rem; }
+.special-key { min-height: 2.35rem; padding: .35rem; background: color-mix(in srgb, white 74%, transparent); color: var(--ink); border: 1.5px solid color-mix(in srgb, var(--ink) 16%, transparent); }
+.special-key.active { background: var(--leaf); color: white; }
+.touchpad { min-height: 17rem; display: grid; grid-template-rows: 1fr auto; align-items: end; gap: .5rem; padding: .75rem; border-radius: 1rem; border: 1.5px dashed color-mix(in srgb, var(--ink) 24%, transparent); background: color-mix(in srgb, white 58%, transparent); touch-action: none; user-select: none; }
+.touchpad > span { align-self: start; text-align: center; font-size: .78rem; color: color-mix(in srgb, var(--ink) 58%, transparent); }
+.touchpad-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: .35rem; }
+.touchpad-buttons button { min-height: 3.1rem; }
 .screen-preview { max-height: min(24vh, 12rem); }
 .section-title { margin: .4rem 0 0; color: var(--moss); font-size: .95rem; }
 .viewer-resolutions { display: grid; gap: .35rem; margin: 0; padding-left: 1.2rem; color: var(--ink); font-size: .85rem; }
@@ -140,4 +152,18 @@ button:disabled { opacity: .45; cursor: not-allowed; }
   .faq-shell .faq-list { gap: .4rem; }
   .faq-shell .faq-item summary { padding: .5rem .75rem; font-size: .85rem; line-height: 1.3; }
   .faq-shell .faq-answer { font-size: .88rem; }
+}
+
+@media (orientation: portrait) and (max-width: 640px) {
+  .reader-shell { width: 100%; max-height: 100svh; overflow: hidden; }
+  .reader-shell .transfer-header,
+  .reader-shell > .lede { display: none; }
+  .reader-card { height: calc(100svh - 3.5rem); }
+  #viewer-panel { height: 100%; grid-template-rows: auto auto minmax(18svh, 32svh) auto auto auto minmax(17svh, 1fr) auto; gap: .35rem; }
+  .camera-overlay { min-height: 2.2rem; }
+  .screen-stage { min-height: 18svh; }
+  .screen-viewport { height: 28svh; aspect-ratio: auto; }
+  .special-keybar { position: sticky; bottom: 0; z-index: 5; background: var(--foam); border-radius: .65rem; }
+  .touchpad { min-height: 17svh; }
+  #leave-btn, #fs-btn, #unmute-btn { min-height: 2.6rem; }
 }

@@ -11,7 +11,9 @@
     "cf:deploy": "wrangler deploy",
     "test": "node --test",
     "test:contract": "node --test tests/contract.test.mjs tests/phase0.test.mjs tests/control.test.mjs",
-    "test:e2e": "node --test tests/e2e.test.mjs"
+    "test:e2e": "node --test tests/e2e.test.mjs",
+    "agent": "node agent/agent.mjs",
+    "test:agent": "node --test tests/agent.test.mjs"
   },
   "engines": {
     "node": ">=18"
@@ -19,5 +21,9 @@
   "devDependencies": {
     "playwright": "^1.65.2",
     "wrangler": "4.171.0"
+  },
+  "dependencies": {
+    "koffi": "^3.4.0",
+    "ws": "^8.23.1"
   }
 }

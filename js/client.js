@@ -46,6 +46,90 @@ function sendControl(id, message) {
   if (channel?.readyState === "open") channel.send(JSON.stringify(message));
 }
 
+function sendAgent(message) {
+  const socket = session?.agentSocket;
+  if (!socket || socket.readyState !== WebSocket.OPEN || !session.agentToken) return false;
+  socket.send(JSON.stringify({ ...message, token: session.agentToken }));
+  return true;
+}
+
+function sendPairRequest(code) {
+  const socket = session?.agentSocket;
+  if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+  socket.send(JSON.stringify({ t: "pair", code }));
+  return true;
+}
+
+function setAgentStatus(state, detail) {
+  if (!session) return;
+  session.agentConnected = state === "connected";
+  $("agent-status").textContent = state === "connected"
+    ? `ネイティブエージェントに接続済み: ${detail || ""}`
+    : state === "control-disabled"
+      ? "エージェントの操作許可がOFFです"
+      : `ネイティブエージェント: ${detail || "接続できません"}`;
+  for (const id of session.grants) sendControl(id, {
+    t: "agent-status",
+    state: session.agentConnected ? "connected" : "error",
+    detail: detail || "エージェントの状態を確認してください",
+  });
+  updateControlUi();
+}
+
+function connectAgent() {
+  if (!session) return;
+  const ports = [17655, 17656, 17657, 17658, 17659];
+  let index = 0;
+  const tryPort = () => {
+    if (!session || index >= ports.length) {
+      setAgentStatus("error", "未起動、またはローカル接続がブロックされています");
+      $("agent-pair-btn").classList.add("hidden");
+      return;
+    }
+    const socket = new WebSocket(`ws://127.0.0.1:${ports[index]}`);
+    session.agentSocket = socket;
+    socket.onopen = () => {
+      setAgentStatus("error", "ペアリングコードを入力してください");
+      $("agent-pair-btn").classList.remove("hidden");
+    };
+    socket.onmessage = (event) => {
+      let message;
+      try { message = JSON.parse(event.data); } catch { return; }
+      if (message.t === "paired" && typeof message.token === "string") {
+        session.agentToken = message.token;
+        session.agentSocketOrigin = location.origin;
+        setAgentStatus("connected", "ペアリング済み");
+        $("agent-pair-btn").textContent = "再ペアリング";
+        sendAgent({ t: "list-displays" });
+      } else if (message.t === "status") {
+        setAgentStatus(message.state, message.detail);
+      } else if (message.t === "displays") {
+        session.displays = Array.isArray(message.list) ? message.list : [];
+        updateAgentDisplayUi();
+      } else if (message.t === "panic") {
+        revokeAll();
+        setAgentStatus("control-disabled", "緊急停止");
+      }
+    };
+    socket.onerror = () => {
+      index++;
+      tryPort();
+    };
+    socket.onclose = () => {
+      if (!session || session.agentSocket !== socket) return;
+      setAgentStatus("error", "接続が切断されました");
+      session.agentToken = "";
+    };
+  };
+  tryPort();
+}
+
+function updateAgentDisplayUi() {
+  if (!session) return;
+  const virtualDisplay = session.displays.find((display) => display.virtual) || session.displays.find((display) => display.primary);
+  if (virtualDisplay) sendAgent({ t: "set-target", id: virtualDisplay.id });
+}
+
 function currentControlBlockReason() {
   if (!session?.pinConfigured) return "no-pin";
   if (!session.controlEnabled) return "disabled";
@@ -104,6 +188,7 @@ function revokeViewer(id) {
   session.grants.delete(id);
   session.pendingRequests.delete(id);
   sendControl(id, { t: "control-revoke" });
+  sendAgent({ t: "revoke", viewer: id });
   if ($("control-dialog").dataset.viewer === id) $("control-dialog").close();
   updateControlUi();
 }
@@ -147,7 +232,10 @@ function approveControlRequest(approved) {
   }
   session.grants.add(id);
   sendControl(id, { t: "control-grant" });
-  sendControl(id, { t: "agent-status", state: "none", detail: "共有側に操作用エージェントがありません" });
+  sendAgent({ t: "grant", viewer: id });
+  sendControl(id, session.agentConnected
+    ? { t: "agent-status", state: "connected", detail: "操作用エージェントに接続済み" }
+    : { t: "agent-status", state: "none", detail: "共有側に操作用エージェントがありません" });
   updateControlUi();
 }
 
@@ -165,6 +253,7 @@ function receiveControlMessage(id, channelName, raw) {
   if (channelName === "input-fast" || channelName === "input-reliable") {
     if (channelName === "input-fast" && !acceptSequence(peerState, message.seq)) return;
     if (!session.grants.has(id) || !session.agentConnected) return;
+    sendAgent({ t: "input", viewer: id, m: message });
     return;
   }
   if (message.t === "hello") {
@@ -252,9 +341,9 @@ async function addViewer(id) {
   session.channels.set(id, channels);
   session.viewerInfo.set(id, { viewport: null, caps: null, limits: {} });
   channels.ctrl.onmessage = (event) => receiveControlMessage(id, "ctrl", event.data);
-  channels.ctrl.onopen = () => sendControl(id, {
-    t: "agent-status", state: "none", detail: "共有側に操作用エージェントがありません",
-  });
+  channels.ctrl.onopen = () => sendControl(id, session.agentConnected
+    ? { t: "agent-status", state: "connected", detail: "操作用エージェントに接続済み" }
+    : { t: "agent-status", state: "none", detail: "共有側に操作用エージェントがありません" });
   channels.reliable.onmessage = (event) => receiveControlMessage(id, "input-reliable", event.data);
   channels.fast.onmessage = (event) => receiveControlMessage(id, "input-fast", event.data);
   updateCount();
@@ -370,9 +459,13 @@ async function start() {
       viewerInfo: new Map(),
       channels: new Map(),
       agentConnected: false,
+      agentSocket: null,
+      agentToken: "",
+      displays: [],
       monitorTimer: 0,
     };
     updateControlUi();
+    connectAgent();
     const videoTrack = stream.getVideoTracks()[0];
     session.monitorTimer = window.setInterval(() => {
       if (currentControlBlockReason() === "not-monitor" && session.grants.size) revokeAll();
@@ -409,6 +502,7 @@ function stop() {
   if (session) {
     revokeAll();
     const closing = session;
+    closing.agentSocket?.close();
     session = null;
     window.clearInterval(closing.monitorTimer);
     closing.events?.close();
@@ -448,6 +542,23 @@ $("control-deny").addEventListener("click", () => approveControlRequest(false));
 $("control-dialog").addEventListener("cancel", (event) => {
   event.preventDefault();
   approveControlRequest(false);
+});
+$("agent-pair-btn").addEventListener("click", () => {
+  $("agent-code-input").value = "";
+  $("agent-dialog").showModal();
+});
+$("agent-pair-cancel").addEventListener("click", () => $("agent-dialog").close());
+$("agent-pair-submit").addEventListener("click", () => {
+  const code = $("agent-code-input").value.replace(/\D/g, "").slice(0, 6);
+  if (!/^\d{6}$/.test(code)) {
+    showBanner("ペアリングコードは6桁で入力してください。");
+    return;
+  }
+  if (!sendPairRequest(code)) {
+    showBanner("エージェントに接続できません。エージェントを起動してください。");
+    return;
+  }
+  $("agent-dialog").close();
 });
 $("copy-btn").addEventListener("click", async () => {
   try {

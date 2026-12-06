@@ -17,7 +17,16 @@ let controlGranted = false;
 let moveSequence = 0;
 let compositionActive = false;
 let ignoreComposedInput = false;
+let zoomScale = 1;
+const latchedSpecialKeys = new Set();
 const activePointers = new Map();
+
+function releaseLatchedSpecialKeys() {
+  if (!controlGranted) return;
+  for (const code of latchedSpecialKeys) sendInput({ t: "key", code, down: false });
+  latchedSpecialKeys.clear();
+  for (const button of document.querySelectorAll(".special-key")) button.classList.remove("active");
+}
 
 function showBanner(message, kind = "error") {
   banner.textContent = message;
@@ -94,18 +103,26 @@ function receiveControlMessage(raw) {
     controlGranted = true;
     $("control-status").textContent = "共有側が操作を許可しました。";
     $("keyboard-btn").classList.remove("hidden");
+    $("special-keybar").classList.remove("hidden");
+    $("touchpad").classList.remove("hidden");
   } else if (message.t === "control-deny") {
+    releaseLatchedSpecialKeys();
     controlGranted = false;
     for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
     activePointers.clear();
     $("control-status").textContent = `操作要求は拒否されました (${message.reason || "不明"})。`;
     $("keyboard-btn").classList.add("hidden");
+    $("special-keybar").classList.add("hidden");
+    $("touchpad").classList.add("hidden");
   } else if (message.t === "control-revoke") {
+    releaseLatchedSpecialKeys();
     controlGranted = false;
     for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
     activePointers.clear();
     $("control-status").textContent = "共有側が操作許可を停止しました。";
     $("keyboard-btn").classList.add("hidden");
+    $("special-keybar").classList.add("hidden");
+    $("touchpad").classList.add("hidden");
   } else if (message.t === "agent-status") {
     $("agent-status").textContent = message.state === "none"
       ? "共有側に操作用エージェントがありません。操作入力は送信されません。"
@@ -143,12 +160,21 @@ function releasePointer(pointer) {
 }
 
 function installPointerControls() {
-  video.addEventListener("pointerdown", (event) => {
+  const pad = $("touchpad");
+  if (!pad) return;
+  const touchpadPoint = (event) => {
+    const rect = pad.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)),
+      y: Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height)),
+    };
+  };
+  pad.addEventListener("pointerdown", (event) => {
     if (!controlGranted || !connection) return;
-    const point = pointerPoint(event);
+    const point = touchpadPoint(event);
     if (!point) return;
     event.preventDefault();
-    video.setPointerCapture?.(event.pointerId);
+    pad.setPointerCapture?.(event.pointerId);
     const pointer = {
       x: event.clientX, y: event.clientY, startX: event.clientX, startY: event.clientY,
       point, moved: false, multiTouch: false, button: null, timer: 0,
@@ -173,10 +199,10 @@ function installPointerControls() {
       sendInput({ t: "down", btn: pointer.button, ...point });
     }
   });
-  video.addEventListener("pointermove", (event) => {
+  pad.addEventListener("pointermove", (event) => {
     if (!controlGranted) return;
     const pointer = activePointers.get(event.pointerId);
-    const point = pointerPoint(event);
+    const point = touchpadPoint(event);
     if (!pointer) {
       if (event.pointerType !== "touch") sendMove(point);
       return;
@@ -188,7 +214,7 @@ function installPointerControls() {
       pointer.y = event.clientY;
       const current = [...activePointers.values()].reduce((sum, item) => ({ x: sum.x + item.x, y: sum.y + item.y }), { x: 0, y: 0 });
       const center = { x: (current.x - previous.x) / activePointers.size, y: (current.y - previous.y) / activePointers.size };
-      const location = pointerPoint(event) || pointer.point;
+      const location = touchpadPoint(event) || pointer.point;
       if (activePointers.size >= 2) sendInput({ t: "wheel", dx: center.x, dy: center.y, ...location });
       return;
     }
@@ -211,12 +237,12 @@ function installPointerControls() {
     releasePointer(pointer);
     activePointers.delete(event.pointerId);
   };
-  video.addEventListener("pointerup", finish);
-  video.addEventListener("pointercancel", finish);
-  video.addEventListener("contextmenu", (event) => event.preventDefault());
-  video.addEventListener("wheel", (event) => {
+  pad.addEventListener("pointerup", finish);
+  pad.addEventListener("pointercancel", finish);
+  pad.addEventListener("contextmenu", (event) => event.preventDefault());
+  pad.addEventListener("wheel", (event) => {
     if (!controlGranted) return;
-    const point = pointerPoint(event);
+    const point = touchpadPoint(event);
     if (!point) return;
     event.preventDefault();
     sendInput({ t: "wheel", dx: event.deltaX, dy: event.deltaY, ...point });
@@ -247,6 +273,44 @@ function setupKeyboardInput() {
     if (!controlGranted || compositionActive || ignoreComposedInput || !input.value) return;
     sendInput({ t: "text", s: input.value.slice(0, 200) });
     input.value = "";
+  });
+}
+
+function setZoom(nextScale) {
+  zoomScale = Math.max(1, Math.min(4, nextScale));
+  video.style.transform = zoomScale === 1 ? "none" : `scale(${zoomScale})`;
+  $("zoom-fit").textContent = zoomScale === 1 ? "1:1" : `${zoomScale.toFixed(1)}×`;
+}
+
+function setupViewerControls() {
+  $("zoom-in").addEventListener("click", () => setZoom(zoomScale + 0.25));
+  $("zoom-out").addEventListener("click", () => setZoom(zoomScale - 0.25));
+  $("zoom-fit").addEventListener("click", () => setZoom(1));
+
+  for (const button of document.querySelectorAll(".special-key")) {
+    button.addEventListener("click", () => {
+      if (!controlGranted) return;
+      const code = button.dataset.code;
+      if (latchedSpecialKeys.has(code)) {
+        latchedSpecialKeys.delete(code);
+        button.classList.remove("active");
+        sendInput({ t: "key", code, down: false });
+      } else {
+        latchedSpecialKeys.add(code);
+        button.classList.add("active");
+        sendInput({ t: "key", code, down: true });
+      }
+    });
+  }
+  $("mouse-left").addEventListener("click", () => {
+    if (!controlGranted) return;
+    sendInput({ t: "down", btn: 0, x: 0.5, y: 0.5 });
+    sendInput({ t: "up", btn: 0, x: 0.5, y: 0.5 });
+  });
+  $("mouse-right").addEventListener("click", () => {
+    if (!controlGranted) return;
+    sendInput({ t: "down", btn: 2, x: 0.5, y: 0.5 });
+    sendInput({ t: "up", btn: 2, x: 0.5, y: 0.5 });
   });
 }
 
@@ -463,6 +527,10 @@ function leave(notify = true) {
   }
   $("control-request-btn").classList.add("hidden");
   $("keyboard-btn").classList.add("hidden");
+  $("special-keybar").classList.add("hidden");
+  $("touchpad").classList.add("hidden");
+  latchedSpecialKeys.clear();
+  for (const button of document.querySelectorAll(".special-key")) button.classList.remove("active");
   $("control-status").textContent = "";
   $("agent-status").textContent = "操作用エージェントの状態を確認しています。";
   current?.events?.close();
@@ -537,6 +605,7 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("resize", sendViewport);
 installPointerControls();
 setupKeyboardInput();
+setupViewerControls();
 window.addEventListener("pagehide", () => leave());
 
 if (params.get("room")) {

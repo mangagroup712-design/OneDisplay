@@ -1,0 +1,65 @@
+export function validateInputMessage(message) {
+  if (!message || typeof message !== "object" || Array.isArray(message)
+    || typeof message.t !== "string" || JSON.stringify(message).length > 1024) return false;
+
+  if (message.t === "move") {
+    return Object.keys(message).length === 4
+      && Number.isFinite(message.x) && message.x >= 0 && message.x <= 1
+      && Number.isFinite(message.y) && message.y >= 0 && message.y <= 1
+      && Number.isSafeInteger(message.seq) && message.seq >= 0;
+  }
+  if (message.t === "down" || message.t === "up") {
+    return Object.keys(message).length === 4
+      && [0, 1, 2].includes(message.btn)
+      && Number.isFinite(message.x) && message.x >= 0 && message.x <= 1
+      && Number.isFinite(message.y) && message.y >= 0 && message.y <= 1;
+  }
+  if (message.t === "key") {
+    return Object.keys(message).length === 3
+      && typeof message.code === "string" && message.code.length <= 32
+      && typeof message.down === "boolean";
+  }
+  if (message.t === "wheel") {
+    return Object.keys(message).length === 5
+      && Number.isFinite(message.dx) && Math.abs(message.dx) <= 12000
+      && Number.isFinite(message.dy) && Math.abs(message.dy) <= 12000
+      && Number.isFinite(message.x) && message.x >= 0 && message.x <= 1
+      && Number.isFinite(message.y) && message.y >= 0 && message.y <= 1;
+  }
+  if (message.t === "text") {
+    return Object.keys(message).length === 2
+      && typeof message.s === "string" && message.s.length <= 200;
+  }
+  return false;
+}
+
+export function validateRate(state, kind, now = Date.now()) {
+  const limit = kind === "move" ? 250 : 200;
+  const window = state[kind] ?? (state[kind] = []);
+  while (window.length && window[0] <= now - 1000) window.shift();
+  if (window.length >= limit) return false;
+  window.push(now);
+  return true;
+}
+
+export function mapNormalizedPoint(point, virtualDesktop, target) {
+  if (!point || !target || !virtualDesktop) return null;
+  const left = virtualDesktop.left;
+  const top = virtualDesktop.top;
+  const width = virtualDesktop.width;
+  const height = virtualDesktop.height;
+  const x = target.x + point.x * target.width;
+  const y = target.y + point.y * target.height;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return {
+    x65535: Math.max(0, Math.min(65535, Math.round((x - left) * 65535 / Math.max(1, width)))),
+    y65535: Math.max(0, Math.min(65535, Math.round((y - top) * 65535 / Math.max(1, height)))),
+  };
+}
+
+export function monitorAspectMatches(videoWidth, videoHeight, monitor, tolerance = 0.01) {
+  if (!videoWidth || !videoHeight || !monitor?.width || !monitor?.height) return false;
+  const videoAspect = videoWidth / videoHeight;
+  const monitorAspect = monitor.width / monitor.height;
+  return Math.abs(videoAspect - monitorAspect) / monitorAspect <= tolerance;
+}

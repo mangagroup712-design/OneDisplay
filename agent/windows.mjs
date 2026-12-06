@@ -1,0 +1,191 @@
+import koffi from "koffi";
+import { spawnSync } from "node:child_process";
+
+const user32 = koffi.load("user32.dll");
+const kernel32 = koffi.load("kernel32.dll");
+const shcore = koffi.load("shcore.dll");
+
+const POINT = koffi.struct("POINT", { x: "int32", y: "int32" });
+const RECT = koffi.struct("RECT", { left: "int32", top: "int32", right: "int32", bottom: "int32" });
+const MONITORINFOEXW = koffi.struct("MONITORINFOEXW", {
+  cbSize: "uint32",
+  rcMonitor: RECT,
+  rcWork: RECT,
+  dwFlags: "uint32",
+  szDevice: koffi.array("char16", 32),
+});
+
+const MOUSEINPUT = koffi.struct("MOUSEINPUT", {
+  dx: "int32", dy: "int32", mouseData: "uint32", dwFlags: "uint32", time: "uint32", dwExtraInfo: "uintptr",
+});
+const KEYBDINPUT = koffi.struct("KEYBDINPUT", {
+  wVk: "uint16", wScan: "uint16", dwFlags: "uint32", time: "uint32", dwExtraInfo: "uintptr",
+});
+const HARDWAREINPUT = koffi.struct("HARDWAREINPUT", { uMsg: "uint32", wParamL: "uint16", wParamH: "uint16" });
+const INPUTUNION = koffi.union("INPUTUNION", { mi: MOUSEINPUT, ki: KEYBDINPUT, hi: HARDWAREINPUT });
+const INPUT = koffi.struct("INPUT", { type: "uint32", data: INPUTUNION });
+const POINTL = koffi.struct("POINTL", { x: "int32", y: "int32" });
+const DEVMODEW = koffi.struct("DEVMODEW", {
+  dmDeviceName: koffi.array("char16", 32),
+  dmSpecVersion: "uint16",
+  dmDriverVersion: "uint16",
+  dmSize: "uint16",
+  dmDriverExtra: "uint16",
+  dmFields: "uint32",
+  dmPosition: POINTL,
+  dmDisplayOrientation: "uint32",
+  dmDisplayFixedOutput: "uint32",
+  dmColor: "int16",
+  dmDuplex: "int16",
+  dmYResolution: "int16",
+  dmTTOption: "int16",
+  dmCollate: "int16",
+  dmFormName: koffi.array("char16", 32),
+  dmLogPixels: "uint16",
+  dmBitsPerPel: "uint32",
+  dmPelsWidth: "uint32",
+  dmPelsHeight: "uint32",
+  dmDisplayFlags: "uint32",
+  dmDisplayFrequency: "uint32",
+  dmICMMethod: "uint32",
+  dmICMIntent: "uint32",
+  dmMediaType: "uint32",
+  dmDitherType: "uint32",
+  dmReserved1: "uint32",
+  dmReserved2: "uint32",
+  dmPanningWidth: "uint32",
+  dmPanningHeight: "uint32",
+});
+
+const MonitorEnumProc = koffi.proto("__stdcall", "MonitorEnumProc", "int", ["void *", "void *", "RECT *", "intptr"]);
+const EnumDisplayMonitors = user32.func("int EnumDisplayMonitors(void *hdc, void *rcClip, MonitorEnumProc *callback, intptr lParam)");
+const GetMonitorInfoW = user32.func("int GetMonitorInfoW(void *hMonitor, MONITORINFOEXW *lpmi)");
+const GetSystemMetrics = user32.func("int GetSystemMetrics(int nIndex)");
+const SendInput = user32.func("uint32 SendInput(uint32 cInputs, INPUT *pInputs, int cbSize)");
+const SetProcessDpiAwareness = shcore.func("long SetProcessDpiAwareness(int value)");
+const ChangeDisplaySettingsExW = user32.func("long ChangeDisplaySettingsExW(char16 *lpszDeviceName, void *lpDevMode, void *hwnd, uint32 dwFlags, void *lParam)");
+const EnumDisplaySettingsExW = user32.func("int EnumDisplaySettingsExW(char16 *lpszDeviceName, uint32 iModeNum, DEVMODEW *lpDevMode, uint32 dwFlags)");
+const MapVirtualKeyW = user32.func("uint32 MapVirtualKeyW(uint32 uCode, uint32 uMapType)");
+const MOUSEEVENTF_ABSOLUTE = 0x8000;
+const MOUSEEVENTF_VIRTUALDESK = 0x4000;
+const MOUSEEVENTF_MOVE = 0x0001;
+const MOUSEEVENTF_LEFTDOWN = 0x0002;
+const MOUSEEVENTF_LEFTUP = 0x0004;
+const MOUSEEVENTF_RIGHTDOWN = 0x0008;
+const MOUSEEVENTF_RIGHTUP = 0x0010;
+const MOUSEEVENTF_MIDDLEDOWN = 0x0020;
+const MOUSEEVENTF_MIDDLEUP = 0x0040;
+const MOUSEEVENTF_WHEEL = 0x0800;
+const MOUSEEVENTF_HWHEEL = 0x1000;
+const KEYEVENTF_EXTENDEDKEY = 0x0001;
+const KEYEVENTF_KEYUP = 0x0002;
+const KEYEVENTF_UNICODE = 0x0004;
+const KEYEVENTF_SCANCODE = 0x0008;
+
+try { SetProcessDpiAwareness(2); } catch {}
+
+export function virtualDesktopBounds() {
+  const left = GetSystemMetrics(76);
+  const top = GetSystemMetrics(77);
+  const width = GetSystemMetrics(78);
+  const height = GetSystemMetrics(79);
+  return { left, top, width, height };
+}
+
+export function listDisplays() {
+  const script = "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | ForEach-Object { [PSCustomObject]@{ id=$_.DeviceName; name=$_.DeviceName; x=$_.Bounds.X; y=$_.Bounds.Y; w=$_.Bounds.Width; h=$_.Bounds.Height; dpi=96; virtual=$false; primary=$_.Primary } } | ConvertTo-Json -Compress";
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-Command", script], { encoding: "utf8", windowsHide: true });
+  if (result.status !== 0 || !result.stdout) return [];
+  try {
+    const parsed = JSON.parse(result.stdout);
+    return (Array.isArray(parsed) ? parsed : [parsed]).map((display) => ({
+      ...display,
+      virtual: /virtual|idd/i.test(`${display.id} ${display.name}`),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function resizeDisplay(deviceName, width, height) {
+  const mode = koffi.alloc(DEVMODEW);
+  mode.dmSize = DEVMODEW.size;
+  mode.dmDeviceName = Array.from(deviceName).concat(Array(32 - deviceName.length).fill("\0"));
+  if (!EnumDisplaySettingsExW(deviceName, 0xffffffff, mode, 0)) return { exact: false, w: 0, h: 0 };
+  mode.dmPelsWidth = width;
+  mode.dmPelsHeight = height;
+  mode.dmFields = 0x00180000 | 0x00080000 | 0x00100000;
+  const testResult = ChangeDisplaySettingsExW(deviceName, mode, null, 0x00000002, null);
+  if (testResult !== 0) return { exact: false, w: width, h: height };
+  const applyResult = ChangeDisplaySettingsExW(deviceName, mode, null, 0x00000001, null);
+  if (applyResult !== 0) return { exact: false, w: width, h: height };
+  return { exact: true, w: width, h: height };
+}
+
+export function moveMouse(point) {
+  const input = koffi.alloc(INPUT, 1);
+  koffi.decode(input, INPUT, {
+    type: 0,
+    data: { mi: { dx: point.x65535, dy: point.y65535, mouseData: 0,
+      dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, time: 0, dwExtraInfo: 0 } },
+  });
+  SendInput(1, input, INPUT.size);
+}
+
+export function mouseButton(button, down) {
+  let flag = 0;
+  if (button === 0) flag = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+  if (button === 1) flag = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+  if (button === 2) flag = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+  if (!flag) return;
+  const input = koffi.alloc(INPUT, 1);
+  koffi.decode(input, INPUT, { type: 0, data: { mi: { dx: 0, dy: 0, mouseData: 0,
+    dwFlags: flag, time: 0, dwExtraInfo: 0 } } });
+  SendInput(1, input, INPUT.size);
+}
+
+export function mouseWheel(dx, dy) {
+  const inputs = [];
+  if (dy !== 0) inputs.push({ type: 0, data: { mi: { dx: 0, dy: 0, mouseData: (dy * 120) >>> 0,
+    dwFlags: MOUSEEVENTF_WHEEL, time: 0, dwExtraInfo: 0 } } });
+  if (dx !== 0) inputs.push({ type: 0, data: { mi: { dx: 0, dy: 0, mouseData: (dx * 120) >>> 0,
+    dwFlags: MOUSEEVENTF_HWHEEL, time: 0, dwExtraInfo: 0 } } });
+  if (!inputs.length) return;
+  const input = koffi.alloc(INPUT, inputs.length);
+  for (let i = 0; i < inputs.length; i++) koffi.decode(input[i], INPUT, inputs[i]);
+  SendInput(inputs.length, input, INPUT.size);
+}
+
+export function sendKey(scanCode, down) {
+  if (!Number.isInteger(scanCode)) return;
+  const extended = scanCode > 0xFF;
+  const scan = scanCode & 0xFF;
+  const input = koffi.alloc(INPUT, 1);
+  koffi.decode(input, INPUT, {
+    type: 1,
+    data: { ki: { wVk: 0, wScan: scan, dwFlags: KEYEVENTF_SCANCODE | (extended ? KEYEVENTF_EXTENDEDKEY : 0) | (down ? 0 : KEYEVENTF_KEYUP),
+      time: 0, dwExtraInfo: 0 } },
+  });
+  SendInput(1, input, INPUT.size);
+}
+
+export function sendUnicode(text) {
+  if (typeof text !== "string" || !text.length) return;
+  const units = Array.from(text).flatMap((character) => {
+    const code = character.codePointAt(0);
+    if (code <= 0xffff) return [code];
+    const surrogate = code - 0x10000;
+    return [0xd800 + (surrogate >> 10), 0xdc00 + (surrogate & 0x3ff)];
+  }).slice(0, 200);
+  const inputs = [];
+  for (const unit of units) {
+    inputs.push({ type: 1, data: { ki: { wVk: 0, wScan: unit,
+      dwFlags: KEYEVENTF_UNICODE, time: 0, dwExtraInfo: 0 } } });
+    inputs.push({ type: 1, data: { ki: { wVk: 0, wScan: unit,
+      dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 } } });
+  }
+  if (!inputs.length) return;
+  const input = koffi.alloc(INPUT, inputs.length);
+  for (let i = 0; i < inputs.length; i++) koffi.decode(input[i], INPUT, inputs[i]);
+  SendInput(inputs.length, input, INPUT.size);
+}

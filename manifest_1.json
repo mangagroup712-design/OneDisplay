@@ -1,0 +1,16 @@
+{
+  "name": "OneDisplay",
+  "short_name": "OneDisplay",
+  "description": "Wi-FiでP2P画面共有するPWA",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#fffdf2",
+  "theme_color": "#f4d878",
+  "icons": [
+    {
+      "src": "/favicon.ico",
+      "sizes": "32x32",
+      "type": "image/x-icon"
+    }
+  ]
+}

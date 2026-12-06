@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>共有 — OneDisplay</title>
+    <meta name="theme-color" content="#f4d878" />
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="stylesheet" href="/css/main.css" />
+    <script type="module" src="/js/client.js"></script>
+  </head>
+  <body>
+    <div class="page">
+      <header class="site-header">
+        <a class="header-brand" href="/">OneDisplay</a>
+        <nav class="header-nav" aria-label="メインメニュー">
+          <a href="/client.html">共有</a>
+          <a href="/join.html">接続</a>
+          <a href="/faq.html">FAQ</a>
+        </nav>
+      </header>
+      <main class="hero narrow">
+        <div class="transfer-header">
+          <div>
+            <p class="brand small">OneDisplay</p>
+            <h1 class="headline">画面を共有</h1>
+          </div>
+          <a class="back-link" href="/">トップへ</a>
+        </div>
+        <p class="lede">共有する画面を選ぶと、同じWi-Fi上の端末へ映像と音声を直接配信します。</p>
+        <div class="form-shell">
+          <section id="setup-card" class="file-card" aria-label="共有設定">
+            <label class="pin-field" for="quality">
+              画質と遅延
+              <select id="quality" class="setting-input">
+                <option value="balanced">バランス（おすすめ）</option>
+                <option value="quality">高画質（ネットワーク負荷大）</option>
+                <option value="latency">低遅延（画質を自動調整）</option>
+              </select>
+            </label>
+            <label class="check">
+              <input id="audio-input" type="checkbox" checked />
+              システム音声も共有（対応ブラウザーのみ）
+            </label>
+            <label class="pin-field" for="pin-input">
+              閲覧用PIN（推奨・6〜8桁）
+              <input id="pin-input" type="password" inputmode="numeric" pattern="[0-9]*" minlength="6" maxlength="8" autocomplete="new-password" placeholder="設定しない場合は空欄" />
+            </label>
+            <p class="hint">PINを設定し、共有ダイアログでは必要なウィンドウだけを選んでください。</p>
+            <button class="primary" id="start-btn" type="button">画面共有を開始</button>
+          </section>
+          <section id="transfer-panel" class="hidden file-card" aria-label="共有中">
+            <div class="room-summary">
+              <span class="hint">閲覧する端末で join.html を開き、次の部屋番号を入力してください</span>
+              <strong class="room-code" id="room-code"></strong>
+              <a id="join-url" class="room-link"></a>
+              <button class="secondary" id="copy-btn" type="button">閲覧リンクをコピー</button>
+              <p id="pin-show" class="hint"></p>
+              <p id="viewer-count" class="hint"></p>
+            </div>
+            <video id="preview" class="screen-preview" autoplay muted playsinline></video>
+            <button class="secondary" id="stop-btn" type="button">共有を停止</button>
+          </section>
+          <p id="banner" class="banner hidden" role="status" aria-live="polite"></p>
+        </div>
+      </main>
+      <footer class="site-footer"><p>OneDisplay - Wi-Fi画面共有</p></footer>
+      <script src="/js/pwa.js" defer></script>
+    </div>
+  </body>
+</html>

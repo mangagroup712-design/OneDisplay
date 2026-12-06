@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>接続 — OneDisplay</title>
+    <meta name="theme-color" content="#f4d878" />
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="stylesheet" href="/css/main.css" />
+    <script type="module" src="/js/join.js"></script>
+  </head>
+  <body>
+    <div class="page">
+      <header class="site-header">
+        <a class="header-brand" href="/">OneDisplay</a>
+        <nav class="header-nav" aria-label="メインメニュー">
+          <a href="/client.html">共有</a>
+          <a href="/join.html">接続</a>
+          <a href="/faq.html">FAQ</a>
+        </nav>
+      </header>
+      <main class="hero reader-shell">
+        <div class="transfer-header">
+          <div>
+            <p class="brand small">OneDisplay</p>
+            <h1 class="headline">共有された画面に接続</h1>
+          </div>
+        </div>
+        <p class="lede">共有側に表示された6桁の部屋番号を入力してください。</p>
+        <div class="reader-card">
+          <section id="join-card" class="file-card">
+            <label class="pin-field" for="room-input">
+              部屋番号
+              <input id="room-input" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="123456" />
+            </label>
+            <label class="pin-field hidden" id="pin-field" for="pin-input">
+              PIN
+              <input id="pin-input" type="password" inputmode="numeric" pattern="[0-9]*" minlength="6" maxlength="8" autocomplete="current-password" />
+            </label>
+            <button class="primary" id="join-btn" type="button">接続</button>
+          </section>
+          <section id="viewer-panel" class="hidden file-card" aria-label="共有画面">
+            <div class="camera-overlay">
+              <strong id="status" role="status">接続しています…</strong>
+              <p class="speed-label" id="stats"></p>
+            </div>
+            <video id="screen" class="screen-view" autoplay playsinline muted></video>
+            <button class="primary hidden" id="unmute-btn" type="button">音声をオンにする</button>
+            <button class="secondary" id="fs-btn" type="button">全画面表示</button>
+            <button class="secondary" id="leave-btn" type="button">退出</button>
+          </section>
+          <p id="banner" class="banner hidden" role="status" aria-live="polite"></p>
+        </div>
+      </main>
+      <footer class="site-footer"><p>OneDisplay - Wi-Fi画面共有</p></footer>
+      <script src="/js/pwa.js" defer></script>
+    </div>
+  </body>
+</html>

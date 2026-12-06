@@ -26,9 +26,7 @@ function releaseLatchedSpecialKeys() {
   for (const code of latchedSpecialKeys) sendInput({ t: "key", code, down: false });
   latchedSpecialKeys.clear();
   for (const button of document.querySelectorAll(".special-key")) button.classList.remove("active");
-  zoomScale = 1;
-  video.style.width = "100%";
-  video.style.height = "100%";
+  setZoom(1);
 }
 
 function showBanner(message, kind = "error") {
@@ -284,8 +282,7 @@ function setupKeyboardInput() {
 
 function setZoom(nextScale) {
   zoomScale = Math.max(1, Math.min(4, nextScale));
-  video.style.width = `${zoomScale * 100}%`;
-  video.style.height = "100%";
+  video.style.transform = `scale(${zoomScale})`;
   $("zoom-fit").textContent = zoomScale === 1 ? "1:1" : `${zoomScale.toFixed(1)}×`;
 }
 

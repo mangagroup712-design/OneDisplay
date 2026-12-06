@@ -97,8 +97,8 @@ test("Chromium connects, negotiates three DataChannels, and enforces host approv
     viewport.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 2, pointerType: "touch", clientX: 180, clientY: 200, bubbles: true }));
     viewport.dispatchEvent(new PointerEvent("pointermove", { pointerId: 2, pointerType: "touch", clientX: 260, clientY: 200, bubbles: true }));
   });
-  const pinchScale = await viewer.locator("#screen").evaluate((video) => video.style.width);
-  assert.notEqual(pinchScale, "100%");
+  const pinchScale = await viewer.locator("#screen").evaluate((video) => video.style.transform);
+  assert.match(pinchScale, /scale\(/);
   await viewer.setViewportSize({ width: 1000, height: 700 });
   await host.waitForFunction(() => document.querySelector("#viewer-resolutions").textContent.includes("1000×700 CSS px"));
 
@@ -126,6 +126,28 @@ test("Chromium connects, negotiates three DataChannels, and enforces host approv
   await host.locator("#control-approve").click();
   await viewer.getByText("共有側が操作を許可しました。").waitFor();
   await viewer.getByText("共有側に操作用エージェントがありません。操作入力は送信されません。").waitFor();
+  await viewer.setViewportSize({ width: 390, height: 844 });
+  const portraitLayout = await viewer.evaluate(() => {
+    const box = (selector) => {
+      const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+      return { x, y, width, height };
+    };
+    return {
+      background: getComputedStyle(document.querySelector(".page")).backgroundColor,
+      screen: box(".screen-stage"),
+      keys: box("#special-keybar"),
+      touchpad: box("#touchpad"),
+      keyboard: box("#keyboard-btn"),
+      touchpadBackground: getComputedStyle(document.querySelector("#touchpad")).backgroundColor,
+    };
+  });
+  assert.equal(portraitLayout.background, "rgb(0, 0, 0)");
+  assert.ok(portraitLayout.screen.width <= 390 * 0.85);
+  assert.ok(portraitLayout.screen.y + portraitLayout.screen.height < portraitLayout.keys.y);
+  assert.ok(portraitLayout.keys.y + portraitLayout.keys.height <= portraitLayout.touchpad.y);
+  assert.ok(portraitLayout.keyboard.y > portraitLayout.touchpad.y);
+  assert.equal(portraitLayout.touchpadBackground, "rgba(0, 0, 0, 0)");
+  await viewer.setViewportSize({ width: 1000, height: 700 });
   const reliableChannel = await viewer.waitForFunction(() =>
     window.__incomingDataChannels.find((channel) => channel.label === "input-reliable" && channel.readyState === "open"),
   );

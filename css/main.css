@@ -114,6 +114,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .dialog-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 .hide-cursor:fullscreen { cursor: none; }
 #join-url { word-break: break-all; font-weight: 600; }
+#viewer-panel:fullscreen { width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; overflow: hidden; background: #000; color: #fff; }
 .room-summary { display: grid; justify-items: start; gap: .55rem; }
 .room-code { font-family: ui-monospace, "Cascadia Code", monospace; font-size: clamp(2rem, 9vw, 2.7rem); letter-spacing: .12em; color: var(--moss); }
 .room-link { color: var(--leaf); }
@@ -155,15 +156,15 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 }
 
 @media (orientation: portrait) and (max-width: 640px) {
-  .reader-shell { width: 100%; height: calc(100svh - 3.8rem); max-height: calc(100svh - 3.8rem); justify-content: flex-start; overflow: hidden; padding-block: .25rem; }
+  .reader-shell { width: 100%; height: auto; max-height: none; min-height: 0; justify-content: center; overflow: visible; padding: 1rem 1.25rem; }
   .reader-shell .transfer-header,
-  .reader-shell > .lede { display: none; }
-  .reader-card { height: 100%; }
-  .reader-shell #join-card { width: min(360px, calc(100% - 1.5rem)); margin: clamp(4rem, 12svh, 8rem) auto 0; gap: .65rem; padding: .5rem 0; }
+  .reader-shell > .lede { width: min(400px, 100%); margin-inline: auto; }
+  .reader-card { height: auto; }
+  .reader-shell #join-card { width: min(400px, 100%); margin: 0 auto; gap: .65rem; padding: .75rem 0; }
   .reader-shell #join-card .pin-field { gap: .25rem; }
   .reader-shell #join-card .pin-field input { height: 44px; min-height: 44px; padding: .55rem .75rem; letter-spacing: .08em; }
   .reader-shell #join-card #join-btn { height: 44px; min-height: 44px; padding: .55rem 1rem; }
-  .page.viewer-active {
+  .page.viewer-active.fullscreen-active {
     width: 100%;
     height: 100dvh;
     min-height: 100dvh;
@@ -171,12 +172,12 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     color: #fff;
     background: #000;
   }
-  .page.viewer-active::before,
-  .page.viewer-active .site-header,
-  .page.viewer-active .site-footer,
-  .page.viewer-active .transfer-header,
-  .page.viewer-active > .reader-shell > .lede { display: none; }
-  .page.viewer-active .reader-shell {
+  .page.viewer-active.fullscreen-active::before,
+  .page.viewer-active.fullscreen-active .site-header,
+  .page.viewer-active.fullscreen-active .site-footer,
+  .page.viewer-active.fullscreen-active .transfer-header,
+  .page.viewer-active.fullscreen-active > .reader-shell > .lede { display: none; }
+  .page.viewer-active.fullscreen-active .reader-shell {
     width: 100%;
     height: 100dvh;
     max-height: 100dvh;
@@ -186,68 +187,73 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     overflow: hidden;
     animation: none;
   }
-  .page.viewer-active .reader-card {
+  .page.viewer-active.fullscreen-active .reader-card {
     width: 100%;
     height: 100%;
     min-height: 0;
     padding: 0;
     border: 0;
   }
-  .page.viewer-active #viewer-panel {
+  .page.viewer-active.fullscreen-active #viewer-panel {
     position: relative;
     width: 100%;
     height: 100%;
     min-height: 0;
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(190px, 27dvh) 50px minmax(0, 1fr);
-    gap: 12px;
+    grid-template-rows: calc(26.5dvh + 18px) 74px minmax(0, 1fr);
+    gap: 0;
     align-content: stretch;
     padding: max(6dvh, env(safe-area-inset-top)) 0 max(5dvh, env(safe-area-inset-bottom));
     border: 0;
     overflow: hidden;
+    background: #000;
+    color: #fff;
   }
-  .page.viewer-active .camera-overlay,
-  .page.viewer-active #agent-status,
-  .page.viewer-active #control-status,
-  .page.viewer-active #unmute-btn,
-  .page.viewer-active #fs-btn,
-  .page.viewer-active #cursor-btn { display: none !important; }
-  .page.viewer-active .screen-stage {
+  .page.viewer-active.fullscreen-active .camera-overlay,
+  .page.viewer-active.fullscreen-active #agent-status,
+  .page.viewer-active.fullscreen-active #control-status,
+  .page.viewer-active.fullscreen-active #unmute-btn,
+  .page.viewer-active.fullscreen-active #fs-btn,
+  .page.viewer-active.fullscreen-active #cursor-btn { display: none !important; }
+  .page.viewer-active.fullscreen-active .screen-stage {
     grid-column: 1;
     grid-row: 1;
     width: min(84vw, 600px);
-    height: 100%;
+    height: 26.5dvh;
     min-height: 0;
     justify-self: center;
+    align-self: start;
     align-content: stretch;
   }
-  .page.viewer-active .screen-viewport {
+  .page.viewer-active.fullscreen-active .screen-viewport {
     width: 100%;
     height: 100%;
     aspect-ratio: auto;
     border-radius: 0;
     background: #050505;
   }
-  .page.viewer-active .screen-viewport .screen-view {
+  .page.viewer-active.fullscreen-active .screen-viewport .screen-view {
     width: 100%;
     height: 100%;
     max-height: none;
     object-fit: contain;
     transform-origin: center center;
   }
-  .page.viewer-active .zoom-controls { display: none; }
-  .page.viewer-active .special-keybar {
+  .page.viewer-active.fullscreen-active .zoom-controls { display: none; }
+  .page.viewer-active.fullscreen-active .special-keybar {
     grid-column: 1;
     grid-row: 2;
     display: grid;
     width: min(84vw, 600px);
     min-height: 50px;
+    height: 50px;
     justify-self: center;
+    align-self: start;
     grid-template-columns: repeat(6, minmax(0, 1fr));
-    gap: 8px;
+    gap: 12px;
     background: transparent;
   }
-  .page.viewer-active .special-key {
+  .page.viewer-active.fullscreen-active .special-key {
     min-width: 0;
     min-height: 48px;
     padding: .2rem;
@@ -260,7 +266,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     line-height: 1;
     text-transform: lowercase;
   }
-  .page.viewer-active #control-request-btn {
+  .page.viewer-active.fullscreen-active #control-request-btn {
     grid-column: 1;
     grid-row: 2;
     width: min(84vw, 600px);
@@ -271,13 +277,14 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     background: transparent;
     color: #fff;
   }
-  .page.viewer-active .touchpad {
+  .page.viewer-active.fullscreen-active .touchpad {
     grid-column: 1;
     grid-row: 3;
     width: min(84vw, 600px);
     min-height: 0;
-    height: 100%;
+    height: min(45dvh, 100%);
     justify-self: center;
+    align-self: start;
     grid-template-rows: 1fr;
     padding: 0;
     border: 0;
@@ -285,9 +292,9 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     background: transparent;
     touch-action: none;
   }
-  .page.viewer-active .touchpad > span,
-  .page.viewer-active .touchpad-buttons { display: none; }
-  .page.viewer-active #keyboard-btn {
+  .page.viewer-active.fullscreen-active .touchpad > span,
+  .page.viewer-active.fullscreen-active .touchpad-buttons { display: none; }
+  .page.viewer-active.fullscreen-active #keyboard-btn {
     position: fixed;
     z-index: 10;
     right: max(6vw, env(safe-area-inset-right));
@@ -302,13 +309,13 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     color: #111;
     font-size: 0;
   }
-  .page.viewer-active #keyboard-btn::before {
+  .page.viewer-active.fullscreen-active #keyboard-btn::before {
     content: "⌨";
     font-size: clamp(28px, 7vw, 42px);
     line-height: 1;
     filter: grayscale(1);
   }
-  .page.viewer-active #leave-btn {
+  .page.viewer-active.fullscreen-active #leave-btn {
     position: fixed;
     z-index: 10;
     top: max(8px, env(safe-area-inset-top));

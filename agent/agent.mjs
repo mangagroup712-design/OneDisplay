@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { WebSocketServer, WebSocket } from "ws";
-import { mapNormalizedPoint, validateInputMessage, validateRate } from "./core.mjs";
+import { mapNormalizedPoint, parseJsonConfig, resolveControlConsent, validateInputMessage, validateRate } from "./core.mjs";
 import { scanCodeForCode } from "./input-map.mjs";
 
 const ports = [17655, 17656, 17657, 17658, 17659];
@@ -32,7 +32,7 @@ try {
 }
 
 function readJson(file, fallback) {
-  try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; }
+  try { return parseJsonConfig(fs.readFileSync(file, "utf8"), fallback); } catch { return fallback; }
 }
 
 function writeState() {
@@ -46,19 +46,19 @@ function writeState() {
 
 function syncTrayControl() {
   const config = readJson(controlFile, {});
-  if (config.enable === true && controlExpiresAt <= Date.now()) {
-    controlEnabled = true;
-    controlExpiresAt = Date.now() + controlTimeoutMinutes * 60000;
-  }
-  if (config.enable === false) {
-    controlEnabled = false;
-    controlExpiresAt = 0;
-  }
-  if (controlEnabled && controlExpiresAt <= Date.now()) {
-    controlEnabled = false;
-    controlExpiresAt = 0;
-  }
+  const wasEnabled = controlEnabled;
+  const consent = resolveControlConsent(
+    { enabled: controlEnabled, expiresAt: controlExpiresAt },
+    config,
+    Date.now(),
+    controlTimeoutMinutes * 60000,
+  );
+  controlEnabled = consent.enabled;
+  controlExpiresAt = consent.expiresAt;
+  if (consent.expired) fs.writeFileSync(controlFile, JSON.stringify({ enable: false }), "utf8");
+  if (wasEnabled && !controlEnabled) releaseAll();
   writeState();
+  if (wasEnabled !== controlEnabled) sendStateToAll();
 }
 
 function showPairDialog(code) {
@@ -106,7 +106,7 @@ function panic() {
   releaseAll();
   controlEnabled = false;
   controlExpiresAt = 0;
-  fs.writeFileSync(controlFile, JSON.stringify({ enable: false, panic: true }), "utf8");
+  fs.writeFileSync(controlFile, JSON.stringify({ enable: false }), "utf8");
   writeState();
   for (const client of wss?.clients || []) send(client, { t: "panic" });
 }
@@ -151,10 +151,16 @@ function startServer(port) {
         }
         pairFailures = 0;
         authenticated = true;
+        ws.isPaired = true;
         pairedOrigin = origin;
         pairedToken = crypto.randomBytes(32).toString("hex");
         send(ws, { t: "paired", token: pairedToken });
-        send(ws, { t: "status", state: windows ? "connected" : "error", detail: windows ? "エージェント接続済み" : "Windows APIを利用できません" });
+        send(ws, {
+          t: "status",
+          state: !windows ? "error" : controlEnabled ? "connected" : "control-disabled",
+          detail: !windows ? "Windows APIを利用できません"
+            : controlEnabled ? "エージェント接続済み・操作許可中" : "エージェント側の操作許可がOFFです",
+        });
         return;
       }
       if (!authenticated || message.token !== pairedToken || origin !== pairedOrigin) return;
@@ -165,7 +171,7 @@ function startServer(port) {
         }
         if (typeof message.viewer === "string") grantedViewers.set(message.viewer, true);
       } else if (message.t === "revoke") {
-        if (typeof message.viewer === "string") grantedViewers.delete(message.viewer);
+        if (typeof message.viewer === "string" && grantedViewers.delete(message.viewer)) releaseAll();
       } else if (message.t === "input") {
         if (!controlEnabled || !grantedViewers.has(message.viewer)) return;
         if (!validateInputMessage(message.m)) return;
@@ -204,7 +210,11 @@ function startServer(port) {
       } else if (message.t === "set-target") {
         const displays = windows?.listDisplays() || [];
         targetDisplay = displays.find((display) => display.id === message.id) || null;
-        if (targetDisplay) send(ws, { t: "status", state: "connected", detail: `操作対象: ${targetDisplay.name}` });
+        if (targetDisplay) send(ws, {
+          t: "status",
+          state: controlEnabled ? "connected" : "control-disabled",
+          detail: `操作対象: ${targetDisplay.name}${controlEnabled ? "" : "（エージェント側の操作許可がOFFです）"}`,
+        });
       } else if (message.t === "resize") {
         targetDisplay = (windows?.listDisplays() || []).find((display) => display.id === message.id) || targetDisplay;
         const result = targetDisplay && windows?.resizeDisplay
@@ -230,16 +240,17 @@ function startServer(port) {
 
 function sendStateToAll() {
   if (!wss) return;
-  for (const client of wss.clients) send(client, {
-    t: "status",
-    state: controlEnabled ? "connected" : "control-disabled",
-    detail: controlEnabled ? "エージェント側の操作許可が有効です" : "エージェント側の操作許可がOFFです",
-  });
+  for (const client of wss.clients) {
+    if (client.isPaired) send(client, {
+      t: "status",
+      state: !windows ? "error" : controlEnabled ? "connected" : "control-disabled",
+      detail: !windows ? "Windows APIを利用できません"
+        : controlEnabled ? "エージェント側の操作許可が有効です" : "エージェント側の操作許可がOFFです",
+    });
+  }
 }
 
-fs.writeFileSync(controlFile, readJson(controlFile, {}).panic === true
-  ? JSON.stringify({ enable: false })
-  : JSON.stringify(readJson(controlFile, {})), "utf8");
+fs.writeFileSync(controlFile, JSON.stringify({ enable: false }), "utf8");
 
 syncTrayControl();
 if (process.platform === "win32") {

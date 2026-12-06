@@ -42,15 +42,35 @@ export function validateRate(state, kind, now = Date.now()) {
   return true;
 }
 
+export function parseJsonConfig(raw, fallback) {
+  if (typeof raw !== "string") return fallback;
+  try {
+    return JSON.parse(raw.replace(/^\uFEFF/, ""));
+  } catch {
+    return fallback;
+  }
+}
+
+export function resolveControlConsent(current, config, now, timeoutMs) {
+  if (config.enable !== true) return { enabled: false, expiresAt: 0, expired: false };
+  if (current.enabled) {
+    if (current.expiresAt > now) return { ...current, expired: false };
+    return { enabled: false, expiresAt: 0, expired: true };
+  }
+  return { enabled: true, expiresAt: now + timeoutMs, expired: false };
+}
+
 export function mapNormalizedPoint(point, virtualDesktop, target) {
   if (!point || !target || !virtualDesktop) return null;
   const left = virtualDesktop.left;
   const top = virtualDesktop.top;
   const width = virtualDesktop.width;
   const height = virtualDesktop.height;
-  const x = target.x + point.x * target.width;
-  const y = target.y + point.y * target.height;
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+  const targetWidth = target.width ?? target.w;
+  const targetHeight = target.height ?? target.h;
+  const x = target.x + point.x * targetWidth;
+  const y = target.y + point.y * targetHeight;
+  if (!(Number.isFinite(x) && Number.isFinite(y) && width > 0 && height > 0)) return null;
   return {
     x65535: Math.max(0, Math.min(65535, Math.round((x - left) * 65535 / Math.max(1, width)))),
     y65535: Math.max(0, Math.min(65535, Math.round((y - top) * 65535 / Math.max(1, height)))),
@@ -58,8 +78,10 @@ export function mapNormalizedPoint(point, virtualDesktop, target) {
 }
 
 export function monitorAspectMatches(videoWidth, videoHeight, monitor, tolerance = 0.01) {
-  if (!videoWidth || !videoHeight || !monitor?.width || !monitor?.height) return false;
+  const width = monitor?.width ?? monitor?.w;
+  const height = monitor?.height ?? monitor?.h;
+  if (!videoWidth || !videoHeight || !width || !height) return false;
   const videoAspect = videoWidth / videoHeight;
-  const monitorAspect = monitor.width / monitor.height;
+  const monitorAspect = width / height;
   return Math.abs(videoAspect - monitorAspect) / monitorAspect <= tolerance;
 }

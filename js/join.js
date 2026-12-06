@@ -4,6 +4,7 @@ import { normalizedVideoPoint } from "./control.js";
 const $ = (id) => document.getElementById(id);
 const banner = $("banner");
 const video = $("screen");
+const viewerPanel = $("viewer-panel");
 const params = new URLSearchParams(location.search);
 
 let connection = null;
@@ -132,14 +133,18 @@ function receiveControlMessage(raw) {
       ? "共有側に操作用エージェントがありません。操作入力は送信されません。"
       : message.state === "connected"
         ? "共有側の操作用エージェントに接続しています。"
-        : `操作用エージェントの状態: ${message.detail || message.state}`;
+        : message.detail === "エージェント側の操作許可がOFFです"
+          ? "共有側でWindows通知領域のOneDisplayから操作許可を有効にしてください。"
+          : `操作用エージェントの状態: ${message.detail || message.state}`;
   } else if (message.t === "ping") {
     sendOnChannel("ctrl", { t: "pong", ts: message.ts });
   }
 }
 
 function updateFullscreenUi() {
-  const isFullscreen = document.fullscreenElement === video;
+  const isFullscreen = document.fullscreenElement === viewerPanel;
+  document.querySelector(".page")?.classList.toggle("fullscreen-active", isFullscreen);
+  $("fs-btn").textContent = isFullscreen ? "全画面を終了" : "全画面表示";
   $("cursor-btn").classList.toggle("hidden", !isFullscreen);
   if (!isFullscreen) video.classList.remove("hide-cursor");
 }
@@ -559,6 +564,10 @@ async function join() {
 }
 
 function leave(notify = true) {
+  if (document.fullscreenElement === viewerPanel) {
+    document.exitFullscreen().catch((error) => console.warn("全画面表示を終了できませんでした。", error));
+  }
+  document.querySelector(".page")?.classList.remove("fullscreen-active");
   window.clearInterval(statsTimer);
   statsTimer = 0;
   const current = connection;
@@ -624,9 +633,9 @@ $("unmute-btn").addEventListener("click", async () => {
 });
 $("fs-btn").addEventListener("click", async () => {
   try {
-    if (!document.fullscreenElement) await video.requestFullscreen();
+    if (!document.fullscreenElement) await viewerPanel.requestFullscreen();
     else await document.exitFullscreen();
-    if (navigator.keyboard?.lock) {
+    if (document.fullscreenElement === viewerPanel && navigator.keyboard?.lock) {
       try {
         await navigator.keyboard.lock();
       } catch (error) {

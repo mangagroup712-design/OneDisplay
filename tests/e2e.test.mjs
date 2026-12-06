@@ -69,6 +69,42 @@ async function connectViewer(page, baseUrl, room, pin = "123456") {
   await page.getByText("接続しました").waitFor({ timeout: 20_000 });
 }
 
+test("portrait join screen keeps the title and centered desktop-style form", async (t) => {
+  const server = await startServer("node");
+  const browser = await chromium.launch({ headless: true });
+  t.after(async () => {
+    await browser.close();
+    await server.close();
+  });
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  await page.goto(`${server.baseUrl.replace("127.0.0.1", "localhost")}/join.html`);
+
+  await page.getByRole("heading", { name: "共有された画面に接続" }).waitFor({ state: "visible" });
+  const layout = await page.evaluate(() => {
+    const box = (selector) => {
+      const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+      return { x, y, width, height };
+    };
+    return {
+      brand: box(".site-header"),
+      title: box(".transfer-header"),
+      description: box(".reader-shell > .lede"),
+      form: box("#join-card"),
+      roomInput: box("#room-input"),
+      joinButton: box("#join-btn"),
+      footer: box(".site-footer"),
+    };
+  });
+  assert.ok(layout.brand.height > 0);
+  assert.ok(layout.footer.height > 0);
+  assert.ok(layout.title.width <= 390 && layout.form.width <= 390);
+  assert.ok(Math.abs(layout.title.x - layout.form.x) <= 1);
+  assert.ok(layout.description.height > 0);
+  assert.ok(Math.abs(layout.description.x - layout.form.x) <= 1);
+  assert.ok(Math.abs(layout.roomInput.height - 44) < 1);
+  assert.ok(Math.abs(layout.joinButton.height - 44) < 1);
+});
+
 test("Chromium connects, negotiates three DataChannels, and enforces host approval", async (t) => {
   const server = await startServer("node");
   const browser = await chromium.launch({ headless: true });
@@ -90,7 +126,8 @@ test("Chromium connects, negotiates three DataChannels, and enforces host approv
   assert.deepEqual(labels, ["ctrl", "input-reliable", "input-fast"]);
   await viewer.getByText("共有側に操作用エージェントがありません。操作入力は送信されません。").waitFor();
   await viewer.setViewportSize({ width: 390, height: 844 });
-  await viewer.waitForFunction(() => getComputedStyle(document.querySelector(".zoom-controls")).display === "none");
+  await viewer.waitForFunction(() => getComputedStyle(document.querySelector(".zoom-controls")).display !== "none");
+  assert.equal(await viewer.evaluate(() => document.querySelector(".page").classList.contains("fullscreen-active")), false);
   await viewer.evaluate(() => {
     const viewport = document.querySelector(".screen-viewport");
     viewport.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 1, pointerType: "touch", clientX: 100, clientY: 200, bubbles: true }));
@@ -127,6 +164,8 @@ test("Chromium connects, negotiates three DataChannels, and enforces host approv
   await viewer.getByText("共有側が操作を許可しました。").waitFor();
   await viewer.getByText("共有側に操作用エージェントがありません。操作入力は送信されません。").waitFor();
   await viewer.setViewportSize({ width: 390, height: 844 });
+  await viewer.locator("#fs-btn").click();
+  await viewer.waitForFunction(() => document.fullscreenElement?.id === "viewer-panel");
   const portraitLayout = await viewer.evaluate(() => {
     const box = (selector) => {
       const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
@@ -147,6 +186,8 @@ test("Chromium connects, negotiates three DataChannels, and enforces host approv
   assert.ok(portraitLayout.keys.y + portraitLayout.keys.height <= portraitLayout.touchpad.y);
   assert.ok(portraitLayout.keyboard.y > portraitLayout.touchpad.y);
   assert.equal(portraitLayout.touchpadBackground, "rgba(0, 0, 0, 0)");
+  await viewer.evaluate(() => document.exitFullscreen());
+  await viewer.waitForFunction(() => !document.querySelector(".page").classList.contains("fullscreen-active"));
   await viewer.setViewportSize({ width: 1000, height: 700 });
   const reliableChannel = await viewer.waitForFunction(() =>
     window.__incomingDataChannels.find((channel) => channel.label === "input-reliable" && channel.readyState === "open"),

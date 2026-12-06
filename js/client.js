@@ -62,11 +62,16 @@ function sendPairRequest(code) {
 
 function setAgentStatus(state, detail) {
   if (!session) return;
+  const wasConnected = session.agentConnected;
   session.agentConnected = state === "connected";
+  if (wasConnected && !session.agentConnected) revokeAll();
+  if (session.agentConnected) {
+    for (const id of session.grants) sendAgent({ t: "grant", viewer: id });
+  }
   $("agent-status").textContent = state === "connected"
     ? `ネイティブエージェントに接続済み: ${detail || ""}`
     : state === "control-disabled"
-      ? "エージェントの操作許可がOFFです"
+      ? "操作するにはWindows通知領域のOneDisplayアイコンから「リモート操作を許可」を選んでください。"
       : `ネイティブエージェント: ${detail || "接続できません"}`;
   for (const id of session.grants) sendControl(id, {
     t: "agent-status",
@@ -98,7 +103,7 @@ function connectAgent() {
       if (message.t === "paired" && typeof message.token === "string") {
         session.agentToken = message.token;
         session.agentSocketOrigin = location.origin;
-        setAgentStatus("connected", "ペアリング済み");
+        setAgentStatus("control-disabled", "ペアリング済み。エージェントの許可状態を確認しています");
         $("agent-pair-btn").textContent = "再ペアリング";
         sendAgent({ t: "list-displays" });
       } else if (message.t === "status") {

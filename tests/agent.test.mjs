@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   mapNormalizedPoint,
   monitorAspectMatches,
+  parseJsonConfig,
+  resolveControlConsent,
   validateInputMessage,
   validateRate,
 } from "../agent/core.mjs";
@@ -19,7 +21,7 @@ test("agent validates only supported input messages", () => {
 
 test("agent applies pointer coordinates to negative monitor layouts", () => {
   const desktop = { left: -1920, top: -500, width: 3840, height: 1580 };
-  const target = { x: 0, y: 0, width: 1920, height: 1080 };
+  const target = { x: 0, y: 0, w: 1920, h: 1080 };
   assert.deepEqual(mapNormalizedPoint({ x: 0.5, y: 0.5 }, desktop, target), {
     x65535: 49151,
     y65535: 43137,
@@ -36,8 +38,24 @@ test("agent rate limiting is independent per input channel", () => {
 
 test("monitor and video aspect mismatch uses 1 percent tolerance", () => {
   assert.equal(monitorAspectMatches(1920, 1080, { width: 1920, height: 1080 }), true);
+  assert.equal(monitorAspectMatches(1920, 1080, { w: 1920, h: 1080 }), true);
   assert.equal(monitorAspectMatches(1920, 1080, { width: 1920, height: 1200 }), false);
   assert.equal(monitorAspectMatches(1920, 1080, { width: 1920, height: 1088 }), true);
+});
+
+test("agent consent transitions notify when enabled and stay disabled after expiry", () => {
+  const enabled = resolveControlConsent({ enabled: false, expiresAt: 0 }, { enable: true }, 1000, 60000);
+  assert.deepEqual(enabled, { enabled: true, expiresAt: 61000, expired: false });
+  const expired = resolveControlConsent(enabled, { enable: true }, 61000, 60000);
+  assert.deepEqual(expired, { enabled: false, expiresAt: 0, expired: true });
+  assert.deepEqual(resolveControlConsent(expired, { enable: false }, 62000, 60000), {
+    enabled: false, expiresAt: 0, expired: false,
+  });
+});
+
+test("agent reads PowerShell UTF-8 files with a byte-order mark", () => {
+  assert.deepEqual(parseJsonConfig('\uFEFF{"enable":true}\r\n', {}), { enable: true });
+  assert.deepEqual(parseJsonConfig("{invalid", { enable: false }), { enable: false });
 });
 
 test("key code mapping covers common special and function keys", () => {

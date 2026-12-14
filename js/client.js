@@ -62,9 +62,10 @@ function sendPairRequest(code) {
 
 function setAgentStatus(state, detail) {
   if (!session) return;
-  const wasConnected = session.agentConnected;
+  session.agentState = state;
   session.agentConnected = state === "connected";
-  if (wasConnected && !session.agentConnected) revokeAll();
+  // エージェントが一時的に切れても承認は取り消さない。入力だけ止め、
+  // 復帰したら承認済みの閲覧者をエージェントへ再登録して自動で再開する。
   if (session.agentConnected) {
     for (const id of session.grants) sendAgent({ t: "grant", viewer: id });
   }
@@ -81,26 +82,47 @@ function setAgentStatus(state, detail) {
   updateControlUi();
 }
 
+function scheduleAgentReconnect() {
+  if (!session || session.agentReconnectTimer) return;
+  session.agentReconnectTimer = window.setTimeout(() => {
+    if (session) session.agentReconnectTimer = 0;
+    connectAgent();
+  }, 3000);
+}
+
 function connectAgent() {
   if (!session) return;
+  if (session.agentSocket && session.agentSocket.readyState <= WebSocket.OPEN) return;
   const ports = [17655, 17656, 17657, 17658, 17659];
   let index = 0;
   const tryPort = () => {
-    if (!session || index >= ports.length) {
-      setAgentStatus("error", "未起動、またはローカル接続がブロックされています");
+    if (!session) return;
+    if (index >= ports.length) {
+      session.agentSocket = null;
+      session.agentSocketOpen = false;
+      setAgentStatus("error", "未起動です。共有PCで npm run agent を実行してください（自動で再接続します）");
       $("agent-pair-btn").classList.add("hidden");
+      scheduleAgentReconnect();
       return;
     }
     const socket = new WebSocket(`ws://127.0.0.1:${ports[index]}`);
     session.agentSocket = socket;
+    let opened = false;
     socket.onopen = () => {
+      opened = true;
+      session.agentSocketOpen = true;
       setAgentStatus("error", "ペアリングコードを入力してください");
       $("agent-pair-btn").classList.remove("hidden");
     };
     socket.onmessage = (event) => {
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
-      if (message.t === "paired" && typeof message.token === "string") {
+      if (message.t === "pair-failed") {
+        showBanner(message.reason === "rotated"
+          ? "ペアリングに5回失敗したため、エージェントが新しいコードを表示しました。新しいコードを入力してください。"
+          : `ペアリングコードが違います（あと${message.remaining ?? "?"}回失敗するとコードが再発行されます）。`);
+      } else if (message.t === "paired" && typeof message.token === "string") {
+        session.agentPaired = true;
         session.agentToken = message.token;
         session.agentSocketOrigin = location.origin;
         setAgentStatus("control-disabled", "ペアリング済み。エージェントの許可状態を確認しています");
@@ -112,18 +134,23 @@ function connectAgent() {
         session.displays = Array.isArray(message.list) ? message.list : [];
         updateAgentDisplayUi();
       } else if (message.t === "panic") {
-        revokeAll();
         setAgentStatus("control-disabled", "緊急停止");
       }
     };
     socket.onerror = () => {
-      index++;
-      tryPort();
+      if (!opened) {
+        index++;
+        tryPort();
+      }
     };
     socket.onclose = () => {
       if (!session || session.agentSocket !== socket) return;
-      setAgentStatus("error", "接続が切断されました");
+      session.agentSocket = null;
+      session.agentSocketOpen = false;
+      session.agentPaired = false;
       session.agentToken = "";
+      setAgentStatus("error", "接続が切断されました（自動で再接続します）");
+      scheduleAgentReconnect();
     };
   };
   tryPort();
@@ -146,6 +173,32 @@ function denyControl(id, reason) {
   sendControl(id, { t: "control-deny", reason });
 }
 
+function updateControlChecklist() {
+  const list = $("control-checklist");
+  if (!list || !session) return;
+  const surface = stream?.getVideoTracks()[0]?.getSettings().displaySurface;
+  const agentLine = session.agentConnected
+    ? "エージェント接続・トレイ許可: OK"
+    : session.agentPaired
+      ? "エージェント接続: OK / トレイの「リモート操作を許可」: 未許可"
+      : session.agentSocketOpen
+        ? "エージェント接続: OK / ペアリング: 未完了"
+        : "エージェント接続: 未接続（npm run agent）";
+  const items = [
+    [session.pinConfigured, "PIN設定"],
+    [surface === "monitor", surface === "monitor" ? "モニター全体を共有中" : "モニター全体の共有（ウィンドウ/タブ共有では操作不可）"],
+    [session.controlEnabled, "「リモート操作を許可する」スイッチ"],
+    [session.agentConnected, agentLine],
+    [session.grants.size > 0, "閲覧者の操作要求を承認"],
+  ];
+  list.replaceChildren(...items.map(([done, label]) => {
+    const item = document.createElement("li");
+    item.className = done ? "check-pass" : "check-fail";
+    item.textContent = `${done ? "✓" : "○"} ${label}`;
+    return item;
+  }));
+}
+
 function updateControlUi() {
   const switchInput = $("control-switch");
   switchInput.disabled = !session?.pinConfigured;
@@ -157,6 +210,7 @@ function updateControlUi() {
   $("control-indicator").textContent = session?.grants.size
     ? `リモート操作を許可中: ${session.grants.size}台`
     : "リモート操作は許可されていません";
+  updateControlChecklist();
   updateViewerResolutions();
 }
 
@@ -215,7 +269,8 @@ function handleControlRequest(id) {
   }
   session.pendingRequests.add(id);
   $("control-dialog").dataset.viewer = id;
-  $("control-dialog-message").textContent = `閲覧端末「${id}」から操作要求が届きました。相手と共有対象を確認してください。`;
+  $("control-dialog-message").textContent = `閲覧端末「${id}」から操作要求が届きました。相手と共有対象を確認してください。`
+    + (session.agentConnected ? "" : "（エージェント未準備のため、承認してもペアリングとトレイ許可が済むまで操作は始まりません）");
   $("control-dialog").showModal();
 }
 
@@ -464,7 +519,11 @@ async function start() {
       viewerInfo: new Map(),
       channels: new Map(),
       agentConnected: false,
+      agentState: "none",
       agentSocket: null,
+      agentSocketOpen: false,
+      agentPaired: false,
+      agentReconnectTimer: 0,
       agentToken: "",
       displays: [],
       monitorTimer: 0,
@@ -474,6 +533,7 @@ async function start() {
     const videoTrack = stream.getVideoTracks()[0];
     session.monitorTimer = window.setInterval(() => {
       if (currentControlBlockReason() === "not-monitor" && session.grants.size) revokeAll();
+      updateControlChecklist();
     }, 500);
     videoTrack?.addEventListener("configurationchange", () => {
       if (currentControlBlockReason() === "not-monitor") revokeAll();
@@ -507,6 +567,7 @@ function stop() {
   if (session) {
     revokeAll();
     const closing = session;
+    window.clearTimeout(closing.agentReconnectTimer);
     closing.agentSocket?.close();
     session = null;
     window.clearInterval(closing.monitorTimer);

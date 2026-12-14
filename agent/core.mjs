@@ -77,6 +77,21 @@ export function mapNormalizedPoint(point, virtualDesktop, target) {
   };
 }
 
+// 共有ページとして認めるOrigin。本番ドメインと、ローカル開発用の
+// localhost / 127.0.0.1（http/https・任意ポート）だけを許可する。
+// 以前は https://localhost しか認めず、http://localhost や
+// http://127.0.0.1 で開いた共有ページが無言で弾かれていた。
+export function originAllowed(origin) {
+  if (!origin || origin === "null") return false;
+  try {
+    const url = new URL(origin);
+    if (url.protocol === "https:" && url.host === "1display.max7.work") return true;
+    if ((url.protocol === "https:" || url.protocol === "http:")
+      && (url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "[::1]")) return true;
+  } catch {}
+  return false;
+}
+
 export function monitorAspectMatches(videoWidth, videoHeight, monitor, tolerance = 0.01) {
   const width = monitor?.width ?? monitor?.w;
   const height = monitor?.height ?? monitor?.h;

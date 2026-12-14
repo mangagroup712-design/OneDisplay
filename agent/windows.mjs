@@ -181,16 +181,22 @@ const DISPLAY_SCRIPT = [
 
 let displayCache = { at: 0, list: [] };
 
-// PowerShell が使えないときの代わり。主モニターは常に(0,0)から始まる。
-function primaryFallback() {
-  return [{
+// PowerShell を起動せずに主モニターの矩形を返す。入力処理のたびに
+// PowerShell を spawnSync すると数秒間エージェント全体が止まるため、
+// 操作対象が未確定のときはこちらを使う。主モニターは常に(0,0)から始まる。
+export function primaryDisplay() {
+  return {
     id: "PRIMARY", name: "主モニター", x: 0, y: 0,
     w: GetSystemMetrics(0), h: GetSystemMetrics(1), dpi: 96, virtual: false, primary: true,
-  }];
+  };
+}
+
+function primaryFallback() {
+  return [primaryDisplay()];
 }
 
 export function listDisplays({ fresh = false } = {}) {
-  if (!fresh && displayCache.list.length && Date.now() - displayCache.at < 5000) return displayCache.list;
+  if (!fresh && displayCache.list.length && Date.now() - displayCache.at < 30000) return displayCache.list;
   let list = [];
   try {
     const result = spawnSync("powershell.exe", [

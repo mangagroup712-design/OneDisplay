@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { WebSocketServer, WebSocket } from "ws";
-import { mapNormalizedPoint, parseJsonConfig, resolveControlConsent, validateInputMessage, validateRate } from "./core.mjs";
+import { mapNormalizedPoint, originAllowed, parseJsonConfig, resolveControlConsent, validateInputMessage, validateRate } from "./core.mjs";
 import { scanCodeForCode } from "./input-map.mjs";
 
 const ports = [17655, 17656, 17657, 17658, 17659];
@@ -56,7 +56,7 @@ function syncTrayControl() {
   controlEnabled = consent.enabled;
   controlExpiresAt = consent.expiresAt;
   if (consent.expired) fs.writeFileSync(controlFile, JSON.stringify({ enable: false }), "utf8");
-  if (wasEnabled && !controlEnabled) releaseAll();
+  if (wasEnabled && !controlEnabled) releaseInputs();
   writeState();
   if (wasEnabled !== controlEnabled) sendStateToAll();
 }
@@ -69,17 +69,6 @@ function showPairDialog(code) {
   });
 }
 
-function originAllowed(origin) {
-  if (!origin || origin === "null") return false;
-  try {
-    const url = new URL(origin);
-    if (url.protocol === "https:" && url.host === "1display.max7.work") return true;
-    if (url.protocol === "https:" && url.hostname === "localhost") return true;
-    if (url.protocol === "http:" && url.hostname === "localhost" && process.env.ONEDISPLAY_ALLOW_HTTP_LOCALHOST === "1") return true;
-  } catch {}
-  return false;
-}
-
 function hostAllowed(request) {
   const host = request.headers.host || "";
   return /^127\.0\.0\.1:\d+$/.test(host) || /^localhost:\d+$/.test(host);
@@ -89,7 +78,7 @@ function send(ws, message) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
 }
 
-function releaseAll() {
+function releaseInputs() {
   for (const key of activeKeys) {
     const scan = scanCodeForCode(key);
     if (windows && scan) windows.sendKey(scan, false);
@@ -99,6 +88,10 @@ function releaseAll() {
   }
   activeKeys.clear();
   activeButtons.clear();
+}
+
+function releaseAll() {
+  releaseInputs();
   grantedViewers.clear();
 }
 
@@ -116,7 +109,7 @@ function startServer(port) {
   wss = new WebSocketServer({
     host: "127.0.0.1",
     port,
-    maxPayload: 1024,
+    maxPayload: 4096,
     verifyClient: ({ req }, done) => {
       if (!hostAllowed(req)) return done(false, 403, "host rejected");
       if (!originAllowed(req.headers.origin)) return done(false, 403, "origin rejected");
@@ -140,14 +133,24 @@ function startServer(port) {
     const seqByViewer = new Map();
     ws.on("message", (raw) => {
       try {
-      if (raw.length > 1024) return;
+      if (raw.length > 4096) return;
       let message;
       try { message = JSON.parse(raw.toString("utf8")); } catch { return; }
       if (!message || typeof message !== "object") return;
       if (message.t === "pair") {
-        if (pairFailures >= 5) return;
         if (typeof message.code !== "string" || message.code !== pairingCode) {
           pairFailures++;
+          if (pairFailures >= 5) {
+            // 総当たり対策にコードを作り直す。無言で永久に締め出すと
+            // 正しい利用者まで操作できなくなるため、新コードを再表示する。
+            pairFailures = 0;
+            pairingCode = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+            console.log(`ペアリングコードを再発行しました: ${pairingCode}`);
+            showPairDialog(pairingCode);
+            send(ws, { t: "pair-failed", reason: "rotated" });
+          } else {
+            send(ws, { t: "pair-failed", reason: "mismatch", remaining: 5 - pairFailures });
+          }
           return;
         }
         pairFailures = 0;
@@ -166,19 +169,25 @@ function startServer(port) {
       }
       if (!authenticated || message.token !== pairedToken || origin !== pairedOrigin) return;
       if (message.t === "grant") {
+        // トレイ許可がOFFでも承認自体は記録する。入力は controlEnabled が
+        // ONになるまで実行されないので、承認とトレイ許可の順序に依存しない。
+        if (typeof message.viewer === "string") {
+          grantedViewers.set(message.viewer, true);
+          // 閲覧ページ再読み込みで seq が 0 に戻っても移動が捨てられないよう初期化する
+          seqByViewer.delete(message.viewer);
+        }
         if (!controlEnabled) {
           send(ws, { t: "status", state: "control-disabled", detail: "エージェント側の操作許可がOFFです" });
-          return;
         }
-        if (typeof message.viewer === "string") grantedViewers.set(message.viewer, true);
       } else if (message.t === "revoke") {
-        if (typeof message.viewer === "string" && grantedViewers.delete(message.viewer)) releaseAll();
+        if (typeof message.viewer === "string" && grantedViewers.delete(message.viewer)) releaseInputs();
+        if (typeof message.viewer === "string") seqByViewer.delete(message.viewer);
       } else if (message.t === "input") {
         if (!controlEnabled || !grantedViewers.has(message.viewer)) return;
         if (!validateInputMessage(message.m)) return;
         const kind = message.m.t === "move" ? "move" : "input";
         if (!validateRate(rate, kind, Date.now())) return;
-        const monitor = targetDisplay || windows?.listDisplays().find((display) => display.primary) || null;
+        const monitor = targetDisplay || windows?.primaryDisplay?.() || null;
         const desktop = windows?.virtualDesktopBounds();
         if (message.m.t === "move") {
           const previous = seqByViewer.get(message.viewer) ?? -1;
@@ -238,6 +247,7 @@ function startServer(port) {
   wss.on("listening", () => {
     console.log(`OneDisplayエージェント待受: 127.0.0.1:${port}`);
     console.log(`ペアリングコード: ${pairingCode}`);
+    console.log("共有ページでこのコードを入力し、通知領域のOneDisplayから「リモート操作を許可」を選んでください。");
     showPairDialog(pairingCode);
   });
   writeState();
@@ -255,7 +265,10 @@ function sendStateToAll() {
   }
 }
 
-fs.writeFileSync(controlFile, JSON.stringify({ enable: false }), "utf8");
+const startAllowed = process.argv.includes("--allow-control")
+  || process.env.ONEDISPLAY_ALLOW_CONTROL === "1";
+fs.writeFileSync(controlFile, JSON.stringify({ enable: startAllowed }), "utf8");
+if (startAllowed) console.log("起動時オプションによりリモート操作を許可状態で開始します。");
 
 syncTrayControl();
 if (process.platform === "win32") {

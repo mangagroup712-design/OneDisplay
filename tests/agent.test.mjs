@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   mapNormalizedPoint,
   monitorAspectMatches,
+  originAllowed,
   parseJsonConfig,
   resolveControlConsent,
   validateInputMessage,
@@ -65,4 +66,15 @@ test("key code mapping covers common special and function keys", () => {
   assert.equal(scanCodeForCode("F12"), 0x58);
   assert.equal(scanCodeForCode("ControlRight"), 0x11D);
   assert.equal(scanCodeForCode("MetaLeft"), 0x15B);
+});
+
+test("agent accepts the production origin and local dev origins only", () => {
+  assert.equal(originAllowed("https://1display.max7.work"), true);
+  assert.equal(originAllowed("http://localhost:8080"), true);
+  assert.equal(originAllowed("https://localhost:8443"), true);
+  assert.equal(originAllowed("http://127.0.0.1:8080"), true);
+  assert.equal(originAllowed("https://evil.example"), false);
+  assert.equal(originAllowed("http://1display.max7.work"), false);
+  assert.equal(originAllowed("null"), false);
+  assert.equal(originAllowed(undefined), false);
 });

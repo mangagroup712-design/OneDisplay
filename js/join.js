@@ -15,6 +15,8 @@ let wakeLock = null;
 let viewportTimer = 0;
 let resizeObserver = null;
 let controlGranted = false;
+let agentReady = false;
+let controlRequestTimer = 0;
 let moveSequence = 0;
 let compositionActive = false;
 let ignoreComposedInput = false;
@@ -92,6 +94,27 @@ function requestWakeLock() {
   }).catch((error) => console.warn("画面のスリープを抑止できませんでした。", error));
 }
 
+const DENY_REASONS = {
+  disabled: "共有側の「リモート操作を許可する」スイッチがOFFです",
+  "no-pin": "共有側がPINを設定していないため操作できません（PIN付きで共有し直してもらってください）",
+  "not-monitor": "共有側がモニター全体ではなくウィンドウ／タブを共有しています",
+  "user-denied": "共有側が拒否しました",
+  limit: "すでに別の端末が操作中です",
+};
+
+function updateControlStatusText() {
+  if (!controlGranted) return;
+  $("control-status").textContent = agentReady
+    ? "操作できます。映像を直接タップ／クリックするか、下のパッドで操作してください。"
+    : "共有側が承認しました。エージェントの準備（ペアリング／トレイ許可）が済むと操作が始まります。";
+}
+
+function clearControlRequestTimer() {
+  window.clearTimeout(controlRequestTimer);
+  controlRequestTimer = 0;
+  $("control-request-btn").disabled = false;
+}
+
 function receiveControlMessage(raw) {
   if (typeof raw !== "string" || new TextEncoder().encode(raw).byteLength > 1024) return;
   let message;
@@ -103,7 +126,8 @@ function receiveControlMessage(raw) {
   if (!message || typeof message !== "object" || typeof message.t !== "string") return;
   if (message.t === "control-grant") {
     controlGranted = true;
-    $("control-status").textContent = "共有側が操作を許可しました。";
+    clearControlRequestTimer();
+    updateControlStatusText();
     $("keyboard-btn").classList.remove("hidden");
     $("special-keybar").classList.remove("hidden");
     $("touchpad").classList.remove("hidden");
@@ -113,7 +137,8 @@ function receiveControlMessage(raw) {
     controlGranted = false;
     for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
     activePointers.clear();
-    $("control-status").textContent = `操作要求は拒否されました (${message.reason || "不明"})。`;
+    clearControlRequestTimer();
+    $("control-status").textContent = `操作要求は拒否されました: ${DENY_REASONS[message.reason] || message.reason || "不明"}`;
     $("keyboard-btn").classList.add("hidden");
     $("special-keybar").classList.add("hidden");
     $("touchpad").classList.add("hidden");
@@ -123,12 +148,15 @@ function receiveControlMessage(raw) {
     controlGranted = false;
     for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
     activePointers.clear();
+    clearControlRequestTimer();
     $("control-status").textContent = "共有側が操作許可を停止しました。";
     $("keyboard-btn").classList.add("hidden");
     $("special-keybar").classList.add("hidden");
     $("touchpad").classList.add("hidden");
     $("control-request-btn").classList.remove("hidden");
   } else if (message.t === "agent-status") {
+    agentReady = message.state === "connected";
+    updateControlStatusText();
     $("agent-status").textContent = message.state === "none"
       ? "共有側に操作用エージェントがありません。操作入力は送信されません。"
       : message.state === "connected"
@@ -259,6 +287,31 @@ function installPointerControls() {
   }, { passive: false });
 }
 
+function setupDocumentKeyboard() {
+  const isFormTarget = (target) => target instanceof HTMLElement
+    && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable);
+  document.addEventListener("keydown", (event) => {
+    if (!controlGranted || !connection || event.isComposing || isFormTarget(event.target)) return;
+    if (event.metaKey && event.code === "KeyR") return;
+    event.preventDefault();
+    sendInput({ t: "key", code: event.code, down: true });
+  });
+  document.addEventListener("keyup", (event) => {
+    if (!controlGranted || !connection || event.isComposing || isFormTarget(event.target)) return;
+    event.preventDefault();
+    sendInput({ t: "key", code: event.code, down: false });
+  });
+  document.addEventListener("paste", (event) => {
+    if (!controlGranted || !connection || isFormTarget(event.target)) return;
+    const text = event.clipboardData?.getData("text");
+    if (!text) return;
+    event.preventDefault();
+    for (let offset = 0; offset < text.length; offset += 200) {
+      sendInput({ t: "text", s: text.slice(offset, offset + 200) });
+    }
+  });
+}
+
 function setupKeyboardInput() {
   const input = $("keyboard-input");
   input.addEventListener("keydown", (event) => {
@@ -292,44 +345,140 @@ function setZoom(nextScale) {
   $("zoom-fit").textContent = zoomScale === 1 ? "1:1" : `${zoomScale.toFixed(1)}×`;
 }
 
-function setupPinchZoom() {
+// 映像そのものを直接操作できるようにする。
+// 以前は映像へのタップ／クリックが何も送らず、画面下のパッドだけが入力経路だったため、
+// 「映像を触っても操作できない」状態だった。未許可時はピンチズーム、許可時は
+// 1本指=ポインター、2本指=スクロール、マウス=移動/クリック/ホイールとして送る。
+function installScreenControls() {
   const viewport = $("screen-stage").querySelector(".screen-viewport");
-  const pointers = new Map();
+  const touches = new Map();
   let startDistance = 0;
   let startScale = 1;
+  let lastCenter = null;
+  let mouseButton = null;
 
   const distance = () => {
-    const items = [...pointers.values()];
+    const items = [...touches.values()];
     if (items.length < 2) return 0;
     return Math.hypot(items[0].x - items[1].x, items[0].y - items[1].y);
   };
+  const center = () => {
+    const items = [...touches.values()];
+    return {
+      x: items.reduce((sum, item) => sum + item.x, 0) / items.length,
+      y: items.reduce((sum, item) => sum + item.y, 0) / items.length,
+    };
+  };
 
   viewport.addEventListener("pointerdown", (event) => {
-    if (event.pointerType !== "touch") return;
+    if (event.pointerType === "touch") {
+      event.preventDefault();
+      try { viewport.setPointerCapture?.(event.pointerId); } catch {}
+      const touch = {
+        x: event.clientX, y: event.clientY,
+        startX: event.clientX, startY: event.clientY,
+        point: pointerPoint(event), moved: false, button: null, timer: 0,
+      };
+      touches.set(event.pointerId, touch);
+      if (touches.size === 2) {
+        startDistance = distance();
+        startScale = zoomScale;
+        lastCenter = center();
+        for (const item of touches.values()) {
+          window.clearTimeout(item.timer);
+          item.timer = 0;
+          if (item.button !== null && item.point) sendInput({ t: "up", btn: item.button, ...item.point });
+          item.button = null;
+          item.moved = true;
+        }
+      } else if (controlGranted && touch.point) {
+        touch.timer = window.setTimeout(() => {
+          if (!touches.has(event.pointerId) || touch.moved || touches.size !== 1) return;
+          touch.button = 2;
+          sendInput({ t: "down", btn: 2, ...touch.point });
+        }, 500);
+      }
+      return;
+    }
+    if (!controlGranted) return;
+    const point = pointerPoint(event);
+    if (!point) return;
     event.preventDefault();
     try { viewport.setPointerCapture?.(event.pointerId); } catch {}
-    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    if (pointers.size === 2) {
-      startDistance = distance();
-      startScale = zoomScale;
-    }
+    mouseButton = event.button === 2 ? 2 : event.button === 1 ? 1 : 0;
+    sendInput({ t: "down", btn: mouseButton, ...point });
   });
+
   viewport.addEventListener("pointermove", (event) => {
-    if (!pointers.has(event.pointerId)) return;
-    event.preventDefault();
-    pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    if (pointers.size === 2 && startDistance > 0) {
-      setZoom(startScale * (distance() / startDistance));
+    if (event.pointerType !== "touch") {
+      if (controlGranted) sendMove(pointerPoint(event));
+      return;
     }
+    const touch = touches.get(event.pointerId);
+    if (!touch) return;
+    event.preventDefault();
+    touch.x = event.clientX;
+    touch.y = event.clientY;
+    const point = pointerPoint(event);
+    if (point) touch.point = point;
+    if (touches.size === 2) {
+      if (controlGranted) {
+        const current = center();
+        if (lastCenter && touch.point) {
+          sendInput({ t: "wheel", dx: -(current.x - lastCenter.x), dy: -(current.y - lastCenter.y), ...touch.point });
+        }
+        lastCenter = current;
+      } else if (startDistance > 0) {
+        setZoom(startScale * (distance() / startDistance));
+      }
+      return;
+    }
+    if (!controlGranted || touches.size !== 1) return;
+    if (Math.hypot(event.clientX - touch.startX, event.clientY - touch.startY) > 5) touch.moved = true;
+    if (touch.moved && touch.button === null) {
+      window.clearTimeout(touch.timer);
+      touch.timer = 0;
+      touch.button = 0;
+      if (touch.point) sendInput({ t: "down", btn: 0, ...touch.point });
+    }
+    sendMove(touch.point);
   });
+
   const finish = (event) => {
-    pointers.delete(event.pointerId);
-    if (pointers.size < 2) {
+    if (event.pointerType !== "touch") {
+      if (controlGranted && mouseButton !== null) {
+        const point = pointerPoint(event) || { x: 0.5, y: 0.5 };
+        sendInput({ t: "up", btn: mouseButton, ...point });
+      }
+      mouseButton = null;
+      return;
+    }
+    const touch = touches.get(event.pointerId);
+    if (!touch) return;
+    window.clearTimeout(touch.timer);
+    if (controlGranted && touches.size === 1 && touch.point) {
+      if (touch.button !== null) {
+        sendInput({ t: "up", btn: touch.button, ...touch.point });
+      } else if (!touch.moved) {
+        sendInput({ t: "down", btn: 0, ...touch.point });
+        sendInput({ t: "up", btn: 0, ...touch.point });
+      }
+    }
+    touches.delete(event.pointerId);
+    if (touches.size < 2) {
       startDistance = 0;
+      lastCenter = null;
     }
   };
   viewport.addEventListener("pointerup", finish);
   viewport.addEventListener("pointercancel", finish);
+  viewport.addEventListener("wheel", (event) => {
+    if (!controlGranted) return;
+    const point = pointerPoint(event);
+    if (!point) return;
+    event.preventDefault();
+    sendInput({ t: "wheel", dx: event.deltaX, dy: event.deltaY, ...point });
+  }, { passive: false });
   viewport.addEventListener("contextmenu", (event) => event.preventDefault());
 }
 
@@ -363,7 +512,7 @@ function setupViewerControls() {
     sendInput({ t: "down", btn: 2, x: 0.5, y: 0.5 });
     sendInput({ t: "up", btn: 2, x: 0.5, y: 0.5 });
   });
-  setupPinchZoom();
+  installScreenControls();
 }
 
 async function checkRoom() {
@@ -574,6 +723,8 @@ function leave(notify = true) {
   const current = connection;
   connection = null;
   controlGranted = false;
+  agentReady = false;
+  clearControlRequestTimer();
   for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
   activePointers.clear();
   resizeObserver?.disconnect();
@@ -619,8 +770,21 @@ $("room-input").addEventListener("blur", checkRoom);
 $("join-btn").addEventListener("click", join);
 $("leave-btn").addEventListener("click", () => leave());
 $("control-request-btn").addEventListener("click", () => {
+  if (connection?.channels.get("ctrl")?.readyState !== "open") {
+    $("control-status").textContent = "接続がまだ完了していません。数秒待ってからもう一度押してください。";
+    return;
+  }
   sendOnChannel("ctrl", { t: "control-request" });
-  $("control-status").textContent = "共有側の承認を待っています。";
+  $("control-request-btn").disabled = true;
+  $("control-status").textContent = "共有側の承認を待っています。共有側画面のダイアログで許可してもらってください。";
+  window.clearTimeout(controlRequestTimer);
+  controlRequestTimer = window.setTimeout(() => {
+    controlRequestTimer = 0;
+    $("control-request-btn").disabled = false;
+    if (!controlGranted) {
+      $("control-status").textContent = "共有側から応答がありません。共有側で「リモート操作を許可する」がONか確認して、もう一度リクエストしてください。";
+    }
+  }, 20000);
 });
 $("keyboard-btn").addEventListener("click", () => $("keyboard-input").focus());
 $("unmute-btn").addEventListener("click", async () => {
@@ -663,6 +827,7 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("resize", sendViewport);
 installPointerControls();
 setupKeyboardInput();
+setupDocumentKeyboard();
 setupViewerControls();
 window.addEventListener("pagehide", () => leave());
 

@@ -91,6 +91,10 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .screen-view { max-height: min(52vh, 34rem); }
 .screen-view { touch-action: none; }
 .screen-stage { display: grid; gap: .45rem; }
+.screen-viewport { position: relative; }
+.play-overlay { position: absolute; inset: 0; margin: auto; width: fit-content; height: fit-content;
+  padding: 1rem 1.6rem; border-radius: 999px; background: rgba(20,12,6,.78); color: #fff7ee;
+  border: 1.5px solid rgba(255,255,255,.35); font-size: 1.05rem; z-index: 2; }
 .screen-viewport { width: 100%; aspect-ratio: 16 / 9; overflow: auto; overscroll-behavior: contain; background: #170d20; border-radius: 1rem; touch-action: none; }
 .screen-viewport .screen-view { width: 100%; max-height: none; aspect-ratio: auto; height: 100%; transform-origin: top left; }
 .zoom-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .35rem; }
@@ -329,4 +333,45 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     color: #fff;
     font-size: .75rem;
   }
+}
+/* 閲覧側 案Aレイアウト（ヘッダー直下ディスプレイ→特殊キー→タッチパッド→ツールバー） */
+.page.viewer-active .transfer-header,
+.page.viewer-active .reader-shell > .lede,
+.page.viewer-active .site-footer { display: none; }
+.page.viewer-active .reader-shell { width: min(920px, calc(100% - 2.5rem)); justify-content: flex-start; padding-top: .35rem; }
+.page.viewer-active #viewer-panel { padding: 0; border-top: 0; gap: .5rem; }
+.viewer-status { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+.viewer-status #status { color: var(--moss); font-size: .95rem; }
+.viewer-toolbar { display: grid; grid-template-columns: repeat(auto-fit, minmax(6.5rem, 1fr)); gap: .4rem; }
+.viewer-toolbar button { display: flex; align-items: center; justify-content: center; gap: .45rem; min-height: 2.9rem; padding: .6rem .5rem; }
+.viewer-toolbar svg { width: 1.15rem; height: 1.15rem; flex: none; }
+.page.viewer-active .special-keybar { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.page.viewer-active .touchpad { min-height: 15rem; grid-template-rows: auto 1fr; }
+#viewer-panel.control-granted .screen-view { cursor: crosshair; }
+#viewer-panel.control-granted .screen-view.hide-cursor { cursor: none; }
+
+/* PC（マウス＋物理キーボード）では座標を直接同期するため、パッド類を隠して画面を広げる */
+@media (hover: hover) and (pointer: fine) {
+  .page.viewer-active #touchpad,
+  .page.viewer-active #keyboard-btn,
+  .page.viewer-active #special-keybar { display: none !important; }
+}
+
+/* 完全全画面: ヘッダーを消し、案Aレイアウトのまま画面いっぱいに伸ばす */
+#viewer-panel:fullscreen {
+  width: 100vw; height: 100dvh; margin: 0; overflow: hidden;
+  display: grid; grid-template-rows: auto minmax(0, 1fr) auto minmax(0, 1fr) auto auto;
+  gap: .5rem; padding: .75rem;
+  background: radial-gradient(1200px 700px at 12% -10%, #ffc890 0%, transparent 55%),
+    radial-gradient(900px 600px at 100% 0%, #ffe3a3 0%, transparent 45%),
+    linear-gradient(165deg, #fff5eb 0%, #ffd2a3 48%, #ffbf85 100%);
+  color: var(--ink);
+}
+#viewer-panel:fullscreen .screen-stage { min-height: 0; }
+#viewer-panel:fullscreen .screen-viewport { height: 100%; aspect-ratio: auto; }
+#viewer-panel:fullscreen .touchpad { min-height: 0; height: 100%; }
+#viewer-panel:fullscreen #agent-status,
+#viewer-panel:fullscreen #control-status { display: none; }
+@media (hover: hover) and (pointer: fine) {
+  #viewer-panel:fullscreen { grid-template-rows: auto minmax(0, 1fr) auto; }
 }

@@ -15,7 +15,13 @@ let wakeLock = null;
 let viewportTimer = 0;
 let resizeObserver = null;
 let controlGranted = false;
+
+function setControlGranted(granted) {
+  controlGranted = granted;
+  document.getElementById("viewer-panel")?.classList.toggle("control-granted", granted);
+}
 let agentReady = false;
+let userUnmuted = false;
 let controlRequestTimer = 0;
 let moveSequence = 0;
 let compositionActive = false;
@@ -125,7 +131,7 @@ function receiveControlMessage(raw) {
   }
   if (!message || typeof message !== "object" || typeof message.t !== "string") return;
   if (message.t === "control-grant") {
-    controlGranted = true;
+    setControlGranted(true);
     clearControlRequestTimer();
     updateControlStatusText();
     $("keyboard-btn").classList.remove("hidden");
@@ -134,7 +140,7 @@ function receiveControlMessage(raw) {
     $("control-request-btn").classList.add("hidden");
   } else if (message.t === "control-deny") {
     releaseLatchedSpecialKeys();
-    controlGranted = false;
+    setControlGranted(false);
     for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
     activePointers.clear();
     clearControlRequestTimer();
@@ -145,7 +151,7 @@ function receiveControlMessage(raw) {
     $("control-request-btn").classList.remove("hidden");
   } else if (message.t === "control-revoke") {
     releaseLatchedSpecialKeys();
-    controlGranted = false;
+    setControlGranted(false);
     for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
     activePointers.clear();
     clearControlRequestTimer();
@@ -172,7 +178,7 @@ function receiveControlMessage(raw) {
 function updateFullscreenUi() {
   const isFullscreen = document.fullscreenElement === viewerPanel;
   document.querySelector(".page")?.classList.toggle("fullscreen-active", isFullscreen);
-  $("fs-btn").textContent = isFullscreen ? "全画面を終了" : "全画面表示";
+  $("fs-btn").querySelector("span").textContent = isFullscreen ? "全画面を終了" : "全画面";
   $("cursor-btn").classList.toggle("hidden", !isFullscreen);
   if (!isFullscreen) video.classList.remove("hide-cursor");
 }
@@ -199,6 +205,7 @@ function releasePointer(pointer) {
 function installPointerControls() {
   const pad = $("touchpad");
   if (!pad) return;
+  let twoFingerTap = null;
   const touchpadPoint = (event) => {
     const rect = pad.getBoundingClientRect();
     return {
@@ -219,16 +226,24 @@ function installPointerControls() {
     activePointers.set(event.pointerId, pointer);
     if (event.pointerType === "touch") {
       if (activePointers.size === 1) {
+        // 長押しで初めてボタンを押す（ドラッグ開始）。ただのドラッグ移動では
+        // ボタンを押さないので、カーソル移動中に誤ってドラッグにならない。
         pointer.timer = window.setTimeout(() => {
           if (!activePointers.has(event.pointerId) || pointer.moved) return;
-          pointer.button = 2;
-          sendInput({ t: "down", btn: 2, ...pointer.point });
-        }, 500);
+          pointer.button = 0;
+          sendInput({ t: "down", btn: 0, ...pointer.point });
+          if (navigator.vibrate) navigator.vibrate(30);
+        }, 450);
       } else {
+        twoFingerTap = { at: performance.now(), scrolled: false };
         for (const active of activePointers.values()) {
           window.clearTimeout(active.timer);
           active.timer = 0;
           active.multiTouch = true;
+          if (active.button !== null && active.point) {
+            sendInput({ t: "up", btn: active.button, ...active.point });
+            active.button = null;
+          }
         }
       }
     } else {
@@ -253,18 +268,19 @@ function installPointerControls() {
       const center = { x: (current.x - previous.x) / activePointers.size, y: (current.y - previous.y) / activePointers.size };
       const location = touchpadPoint(event) || pointer.point;
       // 指の動きと逆向きに、内容が動く(ナチュラルスクロール)ので符号を反転して送る
-      if (activePointers.size >= 2) sendInput({ t: "wheel", dx: -center.x, dy: -center.y, ...location });
+      if (activePointers.size >= 2) {
+        if (twoFingerTap && (Math.abs(center.x) > 2 || Math.abs(center.y) > 2)) twoFingerTap.scrolled = true;
+        sendInput({ t: "wheel", dx: -center.x, dy: -center.y, ...location });
+      }
       return;
     }
     pointer.x = event.clientX;
     pointer.y = event.clientY;
     if (point) pointer.point = point;
-    if (Math.hypot(event.clientX - pointer.startX, event.clientY - pointer.startY) > 5) pointer.moved = true;
-    if (pointer.moved && pointer.button === null) {
+    if (Math.hypot(event.clientX - pointer.startX, event.clientY - pointer.startY) > 5) {
+      pointer.moved = true;
       window.clearTimeout(pointer.timer);
       pointer.timer = 0;
-      pointer.button = 0;
-      sendInput({ t: "down", btn: 0, ...pointer.point });
     }
     sendMove(pointer.point);
   });
@@ -272,8 +288,15 @@ function installPointerControls() {
     const pointer = activePointers.get(event.pointerId);
     if (!pointer) return;
     event.preventDefault();
+    if (pointer.multiTouch && twoFingerTap && !twoFingerTap.scrolled
+      && performance.now() - twoFingerTap.at < 300 && pointer.point) {
+      sendInput({ t: "down", btn: 2, ...pointer.point });
+      sendInput({ t: "up", btn: 2, ...pointer.point });
+      twoFingerTap = null;
+    }
     releasePointer(pointer);
     activePointers.delete(event.pointerId);
+    if (activePointers.size === 0) twoFingerTap = null;
   };
   pad.addEventListener("pointerup", finish);
   pad.addEventListener("pointercancel", finish);
@@ -342,7 +365,7 @@ function setupKeyboardInput() {
 function setZoom(nextScale) {
   zoomScale = Math.max(1, Math.min(4, nextScale));
   video.style.transform = `scale(${zoomScale})`;
-  $("zoom-fit").textContent = zoomScale === 1 ? "1:1" : `${zoomScale.toFixed(1)}×`;
+  $("zoom-fit").querySelector("span").textContent = zoomScale === 1 ? "1:1" : `${zoomScale.toFixed(1)}×`;
 }
 
 // 映像そのものを直接操作できるようにする。
@@ -356,6 +379,7 @@ function installScreenControls() {
   let startScale = 1;
   let lastCenter = null;
   let mouseButton = null;
+  let twoFingerTap = null;
 
   const distance = () => {
     const items = [...touches.values()];
@@ -384,6 +408,7 @@ function installScreenControls() {
         startDistance = distance();
         startScale = zoomScale;
         lastCenter = center();
+        twoFingerTap = { at: performance.now(), scrolled: false };
         for (const item of touches.values()) {
           window.clearTimeout(item.timer);
           item.timer = 0;
@@ -394,9 +419,10 @@ function installScreenControls() {
       } else if (controlGranted && touch.point) {
         touch.timer = window.setTimeout(() => {
           if (!touches.has(event.pointerId) || touch.moved || touches.size !== 1) return;
-          touch.button = 2;
-          sendInput({ t: "down", btn: 2, ...touch.point });
-        }, 500);
+          touch.button = 0;
+          sendInput({ t: "down", btn: 0, ...touch.point });
+          if (navigator.vibrate) navigator.vibrate(30);
+        }, 450);
       }
       return;
     }
@@ -425,7 +451,10 @@ function installScreenControls() {
       if (controlGranted) {
         const current = center();
         if (lastCenter && touch.point) {
-          sendInput({ t: "wheel", dx: -(current.x - lastCenter.x), dy: -(current.y - lastCenter.y), ...touch.point });
+          const dx = current.x - lastCenter.x;
+          const dy = current.y - lastCenter.y;
+          if (twoFingerTap && (Math.abs(dx) > 2 || Math.abs(dy) > 2)) twoFingerTap.scrolled = true;
+          sendInput({ t: "wheel", dx: -dx, dy: -dy, ...touch.point });
         }
         lastCenter = current;
       } else if (startDistance > 0) {
@@ -434,12 +463,10 @@ function installScreenControls() {
       return;
     }
     if (!controlGranted || touches.size !== 1) return;
-    if (Math.hypot(event.clientX - touch.startX, event.clientY - touch.startY) > 5) touch.moved = true;
-    if (touch.moved && touch.button === null) {
+    if (Math.hypot(event.clientX - touch.startX, event.clientY - touch.startY) > 5) {
+      touch.moved = true;
       window.clearTimeout(touch.timer);
       touch.timer = 0;
-      touch.button = 0;
-      if (touch.point) sendInput({ t: "down", btn: 0, ...touch.point });
     }
     sendMove(touch.point);
   });
@@ -456,6 +483,12 @@ function installScreenControls() {
     const touch = touches.get(event.pointerId);
     if (!touch) return;
     window.clearTimeout(touch.timer);
+    if (controlGranted && touches.size === 2 && twoFingerTap && !twoFingerTap.scrolled
+      && performance.now() - twoFingerTap.at < 300 && touch.point) {
+      sendInput({ t: "down", btn: 2, ...touch.point });
+      sendInput({ t: "up", btn: 2, ...touch.point });
+      twoFingerTap = null;
+    }
     if (controlGranted && touches.size === 1 && touch.point) {
       if (touch.button !== null) {
         sendInput({ t: "up", btn: touch.button, ...touch.point });
@@ -468,10 +501,24 @@ function installScreenControls() {
     if (touches.size < 2) {
       startDistance = 0;
       lastCenter = null;
+      if (touches.size === 0) twoFingerTap = null;
     }
   };
   viewport.addEventListener("pointerup", finish);
   viewport.addEventListener("pointercancel", finish);
+  viewport.addEventListener("pointerenter", (event) => {
+    if (event.pointerType === "touch" || !controlGranted) return;
+    const point = pointerPoint(event);
+    if (point) sendInput({ t: "move", ...point, seq: moveSequence++ }, "fast");
+  });
+  viewport.addEventListener("pointerleave", (event) => {
+    if (event.pointerType === "touch") return;
+    if (controlGranted && mouseButton !== null) {
+      const point = pointerPoint(event) || { x: 0.5, y: 0.5 };
+      sendInput({ t: "up", btn: mouseButton, ...point });
+    }
+    mouseButton = null;
+  });
   viewport.addEventListener("wheel", (event) => {
     if (!controlGranted) return;
     const point = pointerPoint(event);
@@ -491,6 +538,11 @@ function setupViewerControls() {
     button.addEventListener("click", () => {
       if (!controlGranted) return;
       const code = button.dataset.code;
+      if (button.dataset.mode === "tap") {
+        sendInput({ t: "key", code, down: true });
+        sendInput({ t: "key", code, down: false });
+        return;
+      }
       if (latchedSpecialKeys.has(code)) {
         latchedSpecialKeys.delete(code);
         button.classList.remove("active");
@@ -502,16 +554,6 @@ function setupViewerControls() {
       }
     });
   }
-  $("mouse-left").addEventListener("click", () => {
-    if (!controlGranted) return;
-    sendInput({ t: "down", btn: 0, x: 0.5, y: 0.5 });
-    sendInput({ t: "up", btn: 0, x: 0.5, y: 0.5 });
-  });
-  $("mouse-right").addEventListener("click", () => {
-    if (!controlGranted) return;
-    sendInput({ t: "down", btn: 2, x: 0.5, y: 0.5 });
-    sendInput({ t: "up", btn: 2, x: 0.5, y: 0.5 });
-  });
   installScreenControls();
 }
 
@@ -592,6 +634,27 @@ function updateStats() {
   });
 }
 
+// 自動再生対策。
+// 以前は映像・音声トラックが届くたびに srcObject を再設定して play() していたため、
+// 2つ目のトラックで1つ目の play() が AbortError で中断され、実際は再生できていても
+// 「再生がブロックされました」と誤表示していた。また音声オン状態のまま再接続すると
+// 音付き自動再生が本当にブロックされる。ミュートで確実に再生開始し、
+// 本当に止まっている場合だけタップ再生ボタンを出す。
+function attemptPlay() {
+  if (!userUnmuted) video.muted = true;
+  const promise = video.play();
+  if (promise) {
+    promise.then(() => {
+      $("play-overlay").classList.add("hidden");
+      clearBanner();
+    }).catch((error) => {
+      if (error?.name === "AbortError") return;
+      if (!video.paused) return;
+      $("play-overlay").classList.remove("hidden");
+    });
+  }
+}
+
 async function join() {
   clearBanner();
   if (!window.isSecureContext) {
@@ -641,12 +704,10 @@ async function join() {
         remoteStream ??= new MediaStream();
         remoteStream.addTrack(event.track);
       }
-      video.srcObject = remoteStream;
-      if (event.track.kind === "audio") $("unmute-btn").classList.remove("hidden");
+      if (video.srcObject !== remoteStream) video.srcObject = remoteStream;
+      if (event.track.kind === "audio" && !userUnmuted) $("unmute-btn").classList.remove("hidden");
       setStatus("映像を受信しています");
-      video.play().catch(() => {
-        showBanner("再生がブロックされました。画面をタップして再生してください。", "ok");
-      });
+      attemptPlay();
       requestWakeLock();
     };
     peer.ondatachannel = (event) => {
@@ -722,7 +783,7 @@ function leave(notify = true) {
   statsTimer = 0;
   const current = connection;
   connection = null;
-  controlGranted = false;
+  setControlGranted(false);
   agentReady = false;
   clearControlRequestTimer();
   for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
@@ -753,6 +814,8 @@ function leave(notify = true) {
   video.pause();
   video.srcObject = null;
   video.muted = true;
+  userUnmuted = false;
+  $("play-overlay").classList.add("hidden");
   remoteStream = null;
   $("unmute-btn").classList.add("hidden");
   $("viewer-panel").classList.add("hidden");
@@ -788,6 +851,7 @@ $("control-request-btn").addEventListener("click", () => {
 });
 $("keyboard-btn").addEventListener("click", () => $("keyboard-input").focus());
 $("unmute-btn").addEventListener("click", async () => {
+  userUnmuted = true;
   video.muted = false;
   try {
     await video.play();
@@ -796,6 +860,19 @@ $("unmute-btn").addEventListener("click", async () => {
     showBanner(`音声を再生できませんでした: ${error.message}`);
   }
 });
+$("play-overlay").addEventListener("click", () => {
+  // ユーザーのタップ自体が再生許可になる。音声はミュートのまま開始し、
+  // 音が欲しい場合は「音声をオンにする」で明示的に切り替える。
+  video.muted = true;
+  userUnmuted = false;
+  attemptPlay();
+});
+video.addEventListener("loadedmetadata", attemptPlay);
+video.addEventListener("canplay", () => {
+  if (video.paused && connection) attemptPlay();
+});
+video.addEventListener("playing", () => $("play-overlay").classList.add("hidden"));
+
 $("fs-btn").addEventListener("click", async () => {
   try {
     if (!document.fullscreenElement) await viewerPanel.requestFullscreen();
@@ -814,8 +891,9 @@ $("fs-btn").addEventListener("click", async () => {
 document.addEventListener("fullscreenchange", updateFullscreenUi);
 $("cursor-btn").addEventListener("click", () => {
   video.classList.toggle("hide-cursor");
-  $("cursor-btn").textContent = video.classList.contains("hide-cursor")
-    ? "全画面でカーソルを表示" : "全画面でカーソルを隠す";
+  $("cursor-btn").querySelector("span").textContent = video.classList.contains("hide-cursor")
+    ? "カーソルを表示"
+    : "カーソルを隠す";
 });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") requestWakeLock();

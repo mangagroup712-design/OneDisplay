@@ -11,14 +11,7 @@
   </head>
   <body>
     <div class="page">
-      <header class="site-header">
-        <a class="header-brand" href="/">OneDisplay</a>
-        <nav class="header-nav" aria-label="メインメニュー">
-          <a href="/client.html">共有</a>
-          <a href="/join.html">接続</a>
-          <a href="/faq.html">FAQ</a>
-        </nav>
-      </header>
+      <header class="site-header"><a class="header-brand" href="/">OneDisplay</a><nav class="header-nav" aria-label="メインメニュー"><a href="/client.html">共有</a><a href="/join.html" aria-current="page">接続</a><a href="/faq.html">FAQ</a></nav></header>
       <main class="hero reader-shell">
         <div class="transfer-header">
           <div>
@@ -40,44 +33,47 @@
             <button class="primary" id="join-btn" type="button">接続</button>
           </section>
           <section id="viewer-panel" class="hidden file-card" aria-label="共有画面">
-            <div class="camera-overlay">
+            <div class="viewer-status">
               <strong id="status" role="status">接続しています…</strong>
-              <p class="speed-label" id="stats"></p>
+              <span class="speed-label" id="stats"></span>
             </div>
             <div id="screen-stage" class="screen-stage">
               <div class="screen-viewport">
                 <video id="screen" class="screen-view" autoplay playsinline muted></video>
+                <button id="play-overlay" class="play-overlay hidden" type="button">▶ タップして再生</button>
               </div>
-              <div class="zoom-controls" aria-label="画面拡大縮小">
-                <button id="zoom-out" class="icon-button" type="button" aria-label="縮小">−</button>
-                <button id="zoom-fit" class="icon-button" type="button" aria-label="画面に合わせる">1:1</button>
-                <button id="zoom-in" class="icon-button" type="button" aria-label="拡大">＋</button>
-              </div>
+            </div>
+            <div id="special-keybar" class="special-keybar hidden" aria-label="特殊キー">
+              <button type="button" class="special-key" data-code="Escape" data-mode="tap">Esc</button>
+              <button type="button" class="special-key" data-code="Tab" data-mode="tap">Tab</button>
+              <button type="button" class="special-key" data-code="ControlLeft">Ctrl</button>
+              <button type="button" class="special-key" data-code="AltLeft">Alt</button>
+              <button type="button" class="special-key" data-code="MetaLeft">Win</button>
+              <button type="button" class="special-key" data-code="ShiftLeft">Shift</button>
+              <button type="button" class="special-key" data-code="ArrowLeft" data-mode="tap" aria-label="左矢印">←</button>
+              <button type="button" class="special-key" data-code="ArrowUp" data-mode="tap" aria-label="上矢印">↑</button>
+              <button type="button" class="special-key" data-code="ArrowDown" data-mode="tap" aria-label="下矢印">↓</button>
+              <button type="button" class="special-key" data-code="ArrowRight" data-mode="tap" aria-label="右矢印">→</button>
+              <button type="button" class="special-key" data-code="Delete" data-mode="tap">Del</button>
+              <button type="button" class="special-key" data-code="Enter" data-mode="tap">Enter</button>
+            </div>
+            <div id="touchpad" class="touchpad hidden" role="application" aria-label="タッチパッド">
+              <span>タップ＝クリック / ドラッグ＝カーソル移動 / 長押ししてドラッグ＝ドラッグ / 2本指タップ＝右クリック / 2本指スクロール</span>
             </div>
             <p id="agent-status" class="hint" role="status">操作用エージェントの状態を確認しています。</p>
             <p id="control-status" class="hint" role="status"></p>
-            <button class="secondary hidden" id="control-request-btn" type="button">リモート操作をリクエスト</button>
-            <div id="special-keybar" class="special-keybar hidden" aria-label="特殊キー">
-              <button type="button" class="special-key" data-code="ControlLeft">ctrl</button>
-              <button type="button" class="special-key" data-code="AltLeft">alt</button>
-              <button type="button" class="special-key" data-code="MetaLeft">win</button>
-              <button type="button" class="special-key" data-code="ShiftLeft">shift</button>
-              <button type="button" class="special-key" data-code="Tab">tab</button>
-              <button type="button" class="special-key" data-code="Escape">esc</button>
+            <div class="viewer-toolbar">
+              <button class="primary hidden" id="control-request-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="5"/><path d="M12 7v3"/></svg><span>操作リクエスト</span></button>
+              <button class="secondary hidden" id="keyboard-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h.01M17 14h.01M10 14h4"/></svg><span>キーボード</span></button>
+              <button class="secondary hidden" id="unmute-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10v4h3l5 4V6l-5 4H4z"/><path d="M15.5 9.5a4 4 0 0 1 0 5M18 7a7 7 0 0 1 0 10"/></svg><span>音声ON</span></button>
+              <button class="secondary" id="zoom-out" type="button" aria-label="縮小"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M8 11h6"/></svg><span>縮小</span></button>
+              <button class="secondary" id="zoom-fit" type="button" aria-label="画面に合わせる"><span>1:1</span></button>
+              <button class="secondary" id="zoom-in" type="button" aria-label="拡大"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M11 8v6M8 11h6"/></svg><span>拡大</span></button>
+              <button class="secondary" id="fs-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span>全画面</span></button>
+              <button class="secondary hidden" id="cursor-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3l14 7-6 2-2 6z"/></svg><span>カーソルを隠す</span></button>
+              <button class="secondary" id="leave-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3M16 17l5-5-5-5M21 12H9"/></svg><span>退出</span></button>
             </div>
-            <div id="touchpad" class="touchpad hidden" role="application" aria-label="マウスパッド">
-              <span>タップ＝クリック / 長押し＝右クリック / 2本指スクロール</span>
-              <div class="touchpad-buttons">
-                <button id="mouse-left" type="button">左クリック</button>
-                <button id="mouse-right" type="button">右クリック</button>
-              </div>
-            </div>
-            <button class="secondary hidden" id="keyboard-btn" type="button">キーボードを開く</button>
             <input id="keyboard-input" class="sr-only" type="text" inputmode="text" autocomplete="off" autocapitalize="off" aria-label="リモート入力用キーボード" />
-            <button class="primary hidden" id="unmute-btn" type="button">音声をオンにする</button>
-            <button class="secondary" id="fs-btn" type="button">全画面表示</button>
-            <button class="secondary hidden" id="cursor-btn" type="button">全画面でカーソルを隠す</button>
-            <button class="secondary" id="leave-btn" type="button">退出</button>
           </section>
           <p id="banner" class="banner hidden" role="status" aria-live="polite"></p>
         </div>

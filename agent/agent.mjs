@@ -8,7 +8,10 @@ import { WebSocketServer, WebSocket } from "ws";
 import { mapNormalizedPoint, originAllowed, parseJsonConfig, resolveControlConsent, validateInputMessage, validateRate } from "./core.mjs";
 import { scanCodeForCode } from "./input-map.mjs";
 
-const ports = [17655, 17656, 17657, 17658, 17659];
+// Single instance only, on a fixed port. Silently taking the next port when
+// another agent (exe or Node) is already running splits pairing: the page
+// talks to the first agent while the user types the second agent's code.
+const port = 17655;
 const stateFile = path.join(os.tmpdir(), "onedisplay-agent-state.json");
 const controlFile = path.join(os.tmpdir(), "onedisplay-agent-control.json");
 let controlEnabled = false;
@@ -105,7 +108,7 @@ function panic() {
 }
 
 let wss;
-function startServer(port) {
+function startServer() {
   wss = new WebSocketServer({
     host: "127.0.0.1",
     port,
@@ -118,19 +121,21 @@ function startServer(port) {
   });
   wss.on("error", (error) => {
     if (error.code === "EADDRINUSE") {
-      wss.close();
-      const next = ports[ports.indexOf(port) + 1];
-      if (next) startServer(next);
-      else console.error("17655〜17659の待受ポートを使用できません。");
-    } else {
-      console.error(error);
+      console.error(
+        "既にOneDisplayエージェントが起動しています。\n" +
+        "古いエージェント（exe版を含む）を終了してから、もう一度起動してください。\n" +
+        "2つ起動すると、共有ページは古い方に接続し、このコードではペアリングできません。",
+      );
+      process.exit(1);
     }
+    console.error(error);
   });
   wss.on("connection", (ws, request) => {
     const origin = request.headers.origin;
     let authenticated = false;
     const rate = { move: [], input: [] };
     const seqByViewer = new Map();
+    send(ws, { t: "hello", kind: "node" });
     ws.on("message", (raw) => {
       try {
       if (raw.length > 4096) return;
@@ -245,12 +250,15 @@ function startServer(port) {
     });
   });
   wss.on("listening", () => {
+    // Only touch the shared control/state files and spawn the tray once we
+    // know this process owns the port. A duplicate start must not flip the
+    // running agent's consent or leave a second tray icon behind.
+    initializeControlAndTray();
     console.log(`OneDisplayエージェント待受: 127.0.0.1:${port}`);
     console.log(`ペアリングコード: ${pairingCode}`);
     console.log("共有ページでこのコードを入力し、通知領域のOneDisplayから「リモート操作を許可」を選んでください。");
     showPairDialog(pairingCode);
   });
-  writeState();
 }
 
 function sendStateToAll() {
@@ -265,23 +273,25 @@ function sendStateToAll() {
   }
 }
 
-const startAllowed = process.argv.includes("--allow-control")
-  || process.env.ONEDISPLAY_ALLOW_CONTROL === "1";
-fs.writeFileSync(controlFile, JSON.stringify({ enable: startAllowed }), "utf8");
-if (startAllowed) console.log("起動時オプションによりリモート操作を許可状態で開始します。");
+function initializeControlAndTray() {
+  const startAllowed = process.argv.includes("--allow-control")
+    || process.env.ONEDISPLAY_ALLOW_CONTROL === "1";
+  fs.writeFileSync(controlFile, JSON.stringify({ enable: startAllowed }), "utf8");
+  if (startAllowed) console.log("起動時オプションによりリモート操作を許可状態で開始します。");
 
-syncTrayControl();
-if (process.platform === "win32") {
-  const tray = path.join(path.dirname(fileURLToPath(import.meta.url)), "tray.ps1");
-  spawn("powershell.exe", ["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-File", tray], {
-    windowsHide: true,
-  });
+  syncTrayControl();
+  if (process.platform === "win32") {
+    const tray = path.join(path.dirname(fileURLToPath(import.meta.url)), "tray.ps1");
+    spawn("powershell.exe", ["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-File", tray], {
+      windowsHide: true,
+    });
+  }
+  setInterval(syncTrayControl, 1000);
+  setInterval(() => {
+    if (process.platform !== "win32") return;
+    const control = readJson(controlFile, {});
+    if (control.panic === true) panic();
+  }, 100).unref();
 }
-setInterval(syncTrayControl, 1000);
-setInterval(() => {
-  if (process.platform !== "win32") return;
-  const control = readJson(controlFile, {});
-  if (control.panic === true) panic();
-}, 100).unref();
 
-startServer(ports[0]);
+startServer();

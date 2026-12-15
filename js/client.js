@@ -111,13 +111,17 @@ function connectAgent() {
     socket.onopen = () => {
       opened = true;
       session.agentSocketOpen = true;
+      session.agentPort = ports[index];
       setAgentStatus("error", "ペアリングコードを入力してください");
       $("agent-pair-btn").classList.remove("hidden");
     };
     socket.onmessage = (event) => {
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
-      if (message.t === "pair-failed") {
+      if (message.t === "hello") {
+        session.agentKind = message.kind === "exe" ? "exe版" : message.kind === "node" ? "Node版" : "";
+        updateControlUi();
+      } else if (message.t === "pair-failed") {
         showBanner(message.reason === "rotated"
           ? "ペアリングに5回失敗したため、エージェントが新しいコードを表示しました。新しいコードを入力してください。"
           : `ペアリングコードが違います（あと${message.remaining ?? "?"}回失敗するとコードが再発行されます）。`);
@@ -182,7 +186,7 @@ function updateControlChecklist() {
     : session.agentPaired
       ? "エージェント接続: OK / トレイの「リモート操作を許可」: 未許可"
       : session.agentSocketOpen
-        ? "エージェント接続: OK / ペアリング: 未完了"
+        ? `エージェント接続: OK${session.agentKind ? `（${session.agentKind}）` : ""} / ペアリング: 未完了（表示中のコードがこのエージェントのものか確認）`
         : "エージェント接続: 未接続（npm run agent）";
   const items = [
     [session.pinConfigured, "PIN設定"],

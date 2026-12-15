@@ -473,6 +473,7 @@ func (a *agent) serveWS(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	a.clients[c] = true
 	a.mu.Unlock()
+	sendJSON(c, map[string]any{"t": "hello", "kind": "exe", "version": version})
 	defer func() {
 		a.mu.Lock()
 		delete(a.clients, c)
@@ -526,19 +527,19 @@ func main() {
 		}
 	}()
 
-	var listener net.Listener
-	var boundPort int
-	for _, port := range ports {
-		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-		if err == nil {
-			listener = l
-			boundPort = port
-			break
-		}
+	// Single instance only. Silently taking the next port when another agent
+	// (e.g. the Node version) is already running splits pairing: the page
+	// talks to the old agent while the user types this agent's code.
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", ports[0]))
+	if err != nil {
+		message := "既にOneDisplayエージェントが起動しています。\n" +
+			"古いエージェント（Node版を含む）を終了してから、もう一度起動してください。\n" +
+			"2つ起動すると、共有ページは古い方に接続し、このコードではペアリングできません。"
+		log.Print(message)
+		showAlertDialog("OneDisplay エージェント", message)
+		os.Exit(1)
 	}
-	if listener == nil {
-		log.Fatal("17655〜17659の待受ポートを使用できません。既にエージェントが起動していないか確認してください。")
-	}
+	boundPort := ports[0]
 	log.Printf("OneDisplayエージェント待受: 127.0.0.1:%d", boundPort)
 	log.Printf("ペアリングコード: %s", ag.pairingCode)
 	log.Print("共有ページでこのコードを入力し、通知領域のOneDisplayから「リモート操作を許可」を選んでください。")

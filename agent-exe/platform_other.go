@@ -39,3 +39,5 @@ func platformListDisplays() []display { return []display{platformPrimaryDisplay(
 func showPairDialog(code string)      { log.Printf("[stub] pair dialog: %s", code) }
 func updateTray()                     {}
 func runTray()                        { select {} }
+
+func showAlertDialog(title, text string) { log.Printf("[stub] alert %s: %s", title, text) }

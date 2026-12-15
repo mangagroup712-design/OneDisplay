@@ -221,3 +221,10 @@ func showPairDialog(code string) {
 		procMessageBoxW.Call(0, uintptr(unsafe.Pointer(text)), uintptr(unsafe.Pointer(title)), 0x00040000|0x00010000)
 	}()
 }
+
+func showAlertDialog(title, text string) {
+	titlePtr, _ := syscall.UTF16PtrFromString(title)
+	textPtr, _ := syscall.UTF16PtrFromString(text)
+	// MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND
+	procMessageBoxW.Call(0, uintptr(unsafe.Pointer(textPtr)), uintptr(unsafe.Pointer(titlePtr)), 0x00000030|0x00040000|0x00010000)
+}

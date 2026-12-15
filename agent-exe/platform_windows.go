@@ -228,3 +228,24 @@ func showAlertDialog(title, text string) {
 	// MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND
 	procMessageBoxW.Call(0, uintptr(unsafe.Pointer(textPtr)), uintptr(unsafe.Pointer(titlePtr)), 0x00000030|0x00040000|0x00010000)
 }
+
+// Move and button in one SendInput batch so the click lands exactly at the
+// requested point even if a stray move was processed just before.
+func platformMouseButtonAt(x65535, y65535, button int, down bool) {
+	flags := map[int][2]uint32{
+		0: {mouseLeftDown, mouseLeftUp},
+		1: {mouseMidDown, mouseMidUp},
+		2: {mouseRightDown, mouseRightUp},
+	}[button]
+	if flags == [2]uint32{} {
+		return
+	}
+	flag := flags[1]
+	if down {
+		flag = flags[0]
+	}
+	inject([]winInput{
+		mouseInput(int32(x65535), int32(y65535), 0, mouseMove|mouseAbsolute|mouseVirtual),
+		mouseInput(0, 0, 0, flag),
+	})
+}

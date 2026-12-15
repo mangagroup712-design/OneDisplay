@@ -41,3 +41,8 @@ func updateTray()                     {}
 func runTray()                        { select {} }
 
 func showAlertDialog(title, text string) { log.Printf("[stub] alert %s: %s", title, text) }
+
+func platformMouseButtonAt(x65535, y65535, button int, down bool) {
+	stubInputCount++
+	log.Printf("[stub] button-at %d %d btn=%d down=%v", x65535, y65535, button, down)
+}

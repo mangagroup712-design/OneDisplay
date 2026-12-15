@@ -306,9 +306,10 @@ func (a *agent) handleInput(c *wsConn, viewer string, raw json.RawMessage) {
 		}
 		a.mu.Unlock()
 		if x, y, ok := a.mapPoint(*m.X, *m.Y); ok {
-			platformMoveMouse(x, y)
+			platformMouseButtonAt(x, y, *m.Btn, down)
+		} else {
+			platformMouseButton(*m.Btn, down)
 		}
-		platformMouseButton(*m.Btn, down)
 	case "wheel":
 		if x, y, ok := a.mapPoint(*m.X, *m.Y); ok {
 			platformMoveMouse(x, y)

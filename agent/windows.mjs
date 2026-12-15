@@ -120,6 +120,20 @@ export function moveMouse(point) {
     MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
 }
 
+export function mouseButtonAt(point, button, down) {
+  const flags = {
+    0: [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP],
+    1: [MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP],
+    2: [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP],
+  }[button];
+  if (!flags || !point) return 0;
+  return inject([
+    mouseInput(point.x65535, point.y65535, 0,
+      MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK),
+    mouseInput(0, 0, 0, down ? flags[0] : flags[1]),
+  ]);
+}
+
 export function mouseButton(button, down) {
   const flags = {
     0: [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP],

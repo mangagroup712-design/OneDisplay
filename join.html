@@ -33,7 +33,7 @@
             <button class="primary" id="join-btn" type="button">接続</button>
           </section>
           <section id="viewer-panel" class="hidden file-card" aria-label="共有画面">
-            <div class="viewer-status">
+            <div class="sr-only">
               <strong id="status" role="status">接続しています…</strong>
               <span class="speed-label" id="stats"></span>
             </div>
@@ -57,17 +57,16 @@
               <button type="button" class="special-key" data-code="Delete" data-mode="tap">Del</button>
               <button type="button" class="special-key" data-code="Enter" data-mode="tap">Enter</button>
             </div>
-            <div id="touchpad" class="touchpad hidden" role="application" aria-label="タッチパッド">
-              <span>タップ＝クリック / ドラッグ＝カーソル移動 / 長押ししてドラッグ＝ドラッグ / 2本指タップ＝右クリック / 2本指スクロール</span>
+            <div id="touchpad" class="touchpad hidden" role="application" aria-label="タッチパッド（タップ＝クリック、ドラッグ＝カーソル移動、長押ししてドラッグ＝ドラッグ、2本指タップ＝右クリック、2本指スクロール）">
+              <span class="touchpad-label">タッチパッド</span>
+              <span class="touchpad-center" aria-hidden="true">TOUCHPAD</span>
             </div>
-            <p id="agent-status" class="hint" role="status">操作用エージェントの状態を確認しています。</p>
-            <p id="control-status" class="hint" role="status"></p>
+            <p id="agent-status" class="sr-only" role="status">操作用エージェントの状態を確認しています。</p>
+            <p id="control-status" class="sr-only" role="status"></p>
             <div class="viewer-toolbar">
               <button class="primary hidden" id="control-request-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="5"/><path d="M12 7v3"/></svg><span>操作リクエスト</span></button>
               <button class="secondary hidden" id="keyboard-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h.01M17 14h.01M10 14h4"/></svg><span>キーボード</span></button>
               <button class="secondary hidden" id="unmute-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10v4h3l5 4V6l-5 4H4z"/><path d="M15.5 9.5a4 4 0 0 1 0 5M18 7a7 7 0 0 1 0 10"/></svg><span>音声ON</span></button>
-              <button class="secondary" id="zoom-out" type="button" aria-label="縮小"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M8 11h6"/></svg><span>縮小</span></button>
-              <button class="secondary" id="zoom-fit" type="button" aria-label="画面に合わせる"><span>1:1</span></button>
               <button class="secondary" id="zoom-in" type="button" aria-label="拡大"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M11 8v6M8 11h6"/></svg><span>拡大</span></button>
               <button class="secondary" id="fs-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span>全画面</span></button>
               <button class="secondary hidden" id="cursor-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3l14 7-6 2-2 6z"/></svg><span>カーソルを隠す</span></button>

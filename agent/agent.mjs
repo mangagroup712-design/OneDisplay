@@ -205,8 +205,8 @@ function startServer() {
           if (message.m.t === "down") activeButtons.add(message.m.btn);
           else activeButtons.delete(message.m.btn);
           const point = mapNormalizedPoint(message.m, desktop, monitor);
-          if (point) windows?.moveMouse(point);
-          windows?.mouseButton(message.m.btn, message.m.t === "down");
+          if (point && windows?.mouseButtonAt) windows.mouseButtonAt(point, message.m.btn, message.m.t === "down");
+          else windows?.mouseButton(message.m.btn, message.m.t === "down");
         } else if (message.m.t === "wheel") {
           const point = mapNormalizedPoint(message.m, desktop, monitor);
           if (point) windows?.moveMouse(point);

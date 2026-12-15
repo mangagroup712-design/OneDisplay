@@ -56,8 +56,12 @@ function sendOnChannel(name, message) {
   if (channel?.readyState === "open") channel.send(JSON.stringify(message));
 }
 
+let heldButtons = 0;
+
 function sendInput(message, channel = "reliable") {
   if (!controlGranted) return;
+  if (message.t === "down") heldButtons++;
+  else if (message.t === "up") heldButtons = Math.max(0, heldButtons - 1);
   sendOnChannel(channel, message);
 }
 
@@ -137,7 +141,9 @@ function receiveControlMessage(raw) {
     $("keyboard-btn").classList.remove("hidden");
     $("special-keybar").classList.remove("hidden");
     $("touchpad").classList.remove("hidden");
-    $("control-request-btn").classList.add("hidden");
+    $("control-request-btn").classList.remove("hidden");
+    $("control-request-btn").disabled = true;
+    $("control-request-btn").querySelector("span").textContent = "操作中";
   } else if (message.t === "control-deny") {
     releaseLatchedSpecialKeys();
     setControlGranted(false);
@@ -149,6 +155,8 @@ function receiveControlMessage(raw) {
     $("special-keybar").classList.add("hidden");
     $("touchpad").classList.add("hidden");
     $("control-request-btn").classList.remove("hidden");
+    $("control-request-btn").disabled = false;
+    $("control-request-btn").querySelector("span").textContent = "操作リクエスト";
   } else if (message.t === "control-revoke") {
     releaseLatchedSpecialKeys();
     setControlGranted(false);
@@ -160,6 +168,8 @@ function receiveControlMessage(raw) {
     $("special-keybar").classList.add("hidden");
     $("touchpad").classList.add("hidden");
     $("control-request-btn").classList.remove("hidden");
+    $("control-request-btn").disabled = false;
+    $("control-request-btn").querySelector("span").textContent = "操作リクエスト";
   } else if (message.t === "agent-status") {
     agentReady = message.state === "connected";
     updateControlStatusText();
@@ -187,8 +197,32 @@ function pointerPoint(event) {
   return normalizedVideoPoint(video, event.clientX, event.clientY);
 }
 
+// Estimated remote cursor position. Touch input is relative (laptop
+// touchpad style): dragging moves the cursor by the finger delta from
+// wherever it currently is, never jumps to the touched spot.
+let cursorPoint = { x: 0.5, y: 0.5 };
+
 function sendMove(point) {
-  if (point) sendInput({ t: "move", ...point, seq: moveSequence++ }, "fast");
+  if (!point) return;
+  cursorPoint = { x: point.x, y: point.y };
+  if (heldButtons > 0) sendInput({ t: "move", ...point, seq: moveSequence++ });
+  else sendInput({ t: "move", ...point, seq: moveSequence++ }, "fast");
+}
+
+function sendRelativeMove(dxPx, dyPx, referenceWidthPx) {
+  if (!referenceWidthPx) return;
+  const gain = 1.4 / referenceWidthPx;
+  sendMove({
+    x: Math.max(0, Math.min(1, cursorPoint.x + dxPx * gain)),
+    y: Math.max(0, Math.min(1, cursorPoint.y + dyPx * gain * (16 / 9))),
+  });
+}
+
+// Tap clicks used to send down+up in the same millisecond; some apps miss
+// such a short press entirely. Hold the button briefly like a real finger.
+function sendClick(button, point) {
+  sendInput({ t: "down", btn: button, ...point });
+  window.setTimeout(() => sendInput({ t: "up", btn: button, ...point }), 60);
 }
 
 function releasePointer(pointer) {
@@ -197,8 +231,7 @@ function releasePointer(pointer) {
   if (pointer.button !== null && pointer.point) {
     sendInput({ t: "up", btn: pointer.button, ...pointer.point });
   } else if (!pointer.moved && pointer.point) {
-    sendInput({ t: "down", btn: 0, ...pointer.point });
-    sendInput({ t: "up", btn: 0, ...pointer.point });
+    sendClick(0, pointer.point);
   }
 }
 
@@ -215,7 +248,7 @@ function installPointerControls() {
   };
   pad.addEventListener("pointerdown", (event) => {
     if (!controlGranted || !connection) return;
-    const point = touchpadPoint(event);
+    const point = event.pointerType === "touch" ? { ...cursorPoint } : touchpadPoint(event);
     if (!point) return;
     event.preventDefault();
     pad.setPointerCapture?.(event.pointerId);
@@ -266,7 +299,7 @@ function installPointerControls() {
       pointer.y = event.clientY;
       const current = [...activePointers.values()].reduce((sum, item) => ({ x: sum.x + item.x, y: sum.y + item.y }), { x: 0, y: 0 });
       const center = { x: (current.x - previous.x) / activePointers.size, y: (current.y - previous.y) / activePointers.size };
-      const location = touchpadPoint(event) || pointer.point;
+      const location = { ...cursorPoint };
       // 指の動きと逆向きに、内容が動く(ナチュラルスクロール)ので符号を反転して送る
       if (activePointers.size >= 2) {
         if (twoFingerTap && (Math.abs(center.x) > 2 || Math.abs(center.y) > 2)) twoFingerTap.scrolled = true;
@@ -274,15 +307,22 @@ function installPointerControls() {
       }
       return;
     }
+    const dx = event.clientX - pointer.x;
+    const dy = event.clientY - pointer.y;
     pointer.x = event.clientX;
     pointer.y = event.clientY;
-    if (point) pointer.point = point;
     if (Math.hypot(event.clientX - pointer.startX, event.clientY - pointer.startY) > 5) {
       pointer.moved = true;
       window.clearTimeout(pointer.timer);
       pointer.timer = 0;
     }
-    sendMove(pointer.point);
+    if (event.pointerType === "touch") {
+      sendRelativeMove(dx, dy, pad.getBoundingClientRect().width);
+      pointer.point = { ...cursorPoint };
+    } else if (point) {
+      pointer.point = point;
+      sendMove(pointer.point);
+    }
   });
   const finish = (event) => {
     const pointer = activePointers.get(event.pointerId);
@@ -290,8 +330,7 @@ function installPointerControls() {
     event.preventDefault();
     if (pointer.multiTouch && twoFingerTap && !twoFingerTap.scrolled
       && performance.now() - twoFingerTap.at < 300 && pointer.point) {
-      sendInput({ t: "down", btn: 2, ...pointer.point });
-      sendInput({ t: "up", btn: 2, ...pointer.point });
+      sendClick(2, pointer.point);
       twoFingerTap = null;
     }
     releasePointer(pointer);
@@ -365,7 +404,7 @@ function setupKeyboardInput() {
 function setZoom(nextScale) {
   zoomScale = Math.max(1, Math.min(4, nextScale));
   video.style.transform = `scale(${zoomScale})`;
-  $("zoom-fit").querySelector("span").textContent = zoomScale === 1 ? "1:1" : `${zoomScale.toFixed(1)}×`;
+  $("zoom-in").querySelector("span").textContent = zoomScale === 1 ? "拡大" : `${zoomScale.toFixed(1)}×`;
 }
 
 // 映像そのものを直接操作できるようにする。
@@ -401,7 +440,7 @@ function installScreenControls() {
       const touch = {
         x: event.clientX, y: event.clientY,
         startX: event.clientX, startY: event.clientY,
-        point: pointerPoint(event), moved: false, button: null, timer: 0,
+        point: { ...cursorPoint }, moved: false, button: null, timer: 0,
       };
       touches.set(event.pointerId, touch);
       if (touches.size === 2) {
@@ -443,10 +482,11 @@ function installScreenControls() {
     const touch = touches.get(event.pointerId);
     if (!touch) return;
     event.preventDefault();
+    const dx = event.clientX - touch.x;
+    const dy = event.clientY - touch.y;
     touch.x = event.clientX;
     touch.y = event.clientY;
-    const point = pointerPoint(event);
-    if (point) touch.point = point;
+    touch.point = { ...cursorPoint };
     if (touches.size === 2) {
       if (controlGranted) {
         const current = center();
@@ -468,7 +508,8 @@ function installScreenControls() {
       window.clearTimeout(touch.timer);
       touch.timer = 0;
     }
-    sendMove(touch.point);
+    sendRelativeMove(dx, dy, viewport.getBoundingClientRect().width);
+    touch.point = { ...cursorPoint };
   });
 
   const finish = (event) => {
@@ -485,16 +526,14 @@ function installScreenControls() {
     window.clearTimeout(touch.timer);
     if (controlGranted && touches.size === 2 && twoFingerTap && !twoFingerTap.scrolled
       && performance.now() - twoFingerTap.at < 300 && touch.point) {
-      sendInput({ t: "down", btn: 2, ...touch.point });
-      sendInput({ t: "up", btn: 2, ...touch.point });
+      sendClick(2, touch.point);
       twoFingerTap = null;
     }
     if (controlGranted && touches.size === 1 && touch.point) {
       if (touch.button !== null) {
         sendInput({ t: "up", btn: touch.button, ...touch.point });
       } else if (!touch.moved) {
-        sendInput({ t: "down", btn: 0, ...touch.point });
-        sendInput({ t: "up", btn: 0, ...touch.point });
+        sendClick(0, touch.point);
       }
     }
     touches.delete(event.pointerId);
@@ -508,8 +547,7 @@ function installScreenControls() {
   viewport.addEventListener("pointercancel", finish);
   viewport.addEventListener("pointerenter", (event) => {
     if (event.pointerType === "touch" || !controlGranted) return;
-    const point = pointerPoint(event);
-    if (point) sendInput({ t: "move", ...point, seq: moveSequence++ }, "fast");
+    sendMove(pointerPoint(event));
   });
   viewport.addEventListener("pointerleave", (event) => {
     if (event.pointerType === "touch") return;
@@ -530,9 +568,7 @@ function installScreenControls() {
 }
 
 function setupViewerControls() {
-  $("zoom-in").addEventListener("click", () => setZoom(zoomScale + 0.25));
-  $("zoom-out").addEventListener("click", () => setZoom(zoomScale - 0.25));
-  $("zoom-fit").addEventListener("click", () => setZoom(1));
+  $("zoom-in").addEventListener("click", () => setZoom(zoomScale >= 2 ? 1 : zoomScale + 0.5));
 
   for (const button of document.querySelectorAll(".special-key")) {
     button.addEventListener("click", () => {
@@ -733,6 +769,8 @@ async function join() {
         setStatus("接続しました");
         clearBanner();
         $("control-request-btn").classList.remove("hidden");
+        $("control-request-btn").disabled = false;
+        $("control-request-btn").querySelector("span").textContent = "操作リクエスト";
         window.clearInterval(statsTimer);
         statsTimer = window.setInterval(updateStats, 1500);
       } else if (peer.connectionState === "disconnected") {

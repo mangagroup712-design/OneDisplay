@@ -1,4 +1,4 @@
-const VERSION = "v21";
+const VERSION = "v24";
 const CACHE = `onedisplay-${VERSION}`;
 const SHELL = [
   "/", "/client.html", "/join.html", "/faq.html", "/404.html",

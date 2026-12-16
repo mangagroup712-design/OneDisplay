@@ -125,6 +125,15 @@ function clearControlRequestTimer() {
   $("control-request-btn").disabled = false;
 }
 
+const CONTROL_ICONS = {
+  request: '<rect x="7" y="3" width="10" height="18" rx="5"/><path d="M12 7v3"/>',
+  granted: '<circle cx="12" cy="12" r="9"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/>',
+};
+function setControlButton(granted) {
+  const btn = $("control-request-btn");
+  btn.querySelector("svg").innerHTML = granted ? CONTROL_ICONS.granted : CONTROL_ICONS.request;
+  btn.querySelector("span").textContent = granted ? "操作中" : "操作リクエスト";
+}
 function receiveControlMessage(raw) {
   if (typeof raw !== "string" || new TextEncoder().encode(raw).byteLength > 1024) return;
   let message;
@@ -143,7 +152,7 @@ function receiveControlMessage(raw) {
     $("touchpad").classList.remove("hidden");
     $("control-request-btn").classList.remove("hidden");
     $("control-request-btn").disabled = true;
-    $("control-request-btn").querySelector("span").textContent = "操作中";
+    setControlButton(true);
   } else if (message.t === "control-deny") {
     releaseLatchedSpecialKeys();
     setControlGranted(false);
@@ -156,7 +165,7 @@ function receiveControlMessage(raw) {
     $("touchpad").classList.add("hidden");
     $("control-request-btn").classList.remove("hidden");
     $("control-request-btn").disabled = false;
-    $("control-request-btn").querySelector("span").textContent = "操作リクエスト";
+    setControlButton(false);
   } else if (message.t === "control-revoke") {
     releaseLatchedSpecialKeys();
     setControlGranted(false);
@@ -169,7 +178,7 @@ function receiveControlMessage(raw) {
     $("touchpad").classList.add("hidden");
     $("control-request-btn").classList.remove("hidden");
     $("control-request-btn").disabled = false;
-    $("control-request-btn").querySelector("span").textContent = "操作リクエスト";
+    setControlButton(false);
   } else if (message.t === "agent-status") {
     agentReady = message.state === "connected";
     updateControlStatusText();
@@ -770,7 +779,7 @@ async function join() {
         clearBanner();
         $("control-request-btn").classList.remove("hidden");
         $("control-request-btn").disabled = false;
-        $("control-request-btn").querySelector("span").textContent = "操作リクエスト";
+        setControlButton(false);
         window.clearInterval(statsTimer);
         statsTimer = window.setInterval(updateStats, 1500);
       } else if (peer.connectionState === "disconnected") {
@@ -889,12 +898,23 @@ $("control-request-btn").addEventListener("click", () => {
 });
 $("keyboard-btn").addEventListener("click", () => $("keyboard-input").focus());
 $("unmute-btn").addEventListener("click", async () => {
+  const btn = $("unmute-btn");
+  if (userUnmuted) {
+    userUnmuted = false;
+    video.muted = true;
+    btn.classList.replace("primary", "secondary");
+    btn.querySelector("span").textContent = "音声OFF";
+    return;
+  }
   userUnmuted = true;
   video.muted = false;
   try {
     await video.play();
-    $("unmute-btn").classList.add("hidden");
+    btn.classList.replace("secondary", "primary");
+    btn.querySelector("span").textContent = "音声ON";
   } catch (error) {
+    userUnmuted = false;
+    video.muted = true;
     showBanner(`音声を再生できませんでした: ${error.message}`);
   }
 });

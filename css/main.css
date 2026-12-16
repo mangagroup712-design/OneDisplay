@@ -393,3 +393,39 @@ button:disabled { opacity: .45; cursor: not-allowed; }
   color: color-mix(in srgb, var(--ink) 35%, transparent); font-size: .9rem; font-weight: 600;
 }
 #control-request-btn:disabled { opacity: 1; }
+
+/* プレビュー版UIそのまま: 余白・キー・パッド・ツールバーの見た目 */
+.page.viewer-active .reader-shell { width: calc(100% - 1.5rem); max-width: 920px; padding-inline: 0; }
+.page.viewer-active .site-header { width: calc(100% - 1.5rem); max-width: 920px; }
+.page.viewer-active .screen-viewport { border-radius: 1.25rem; }
+.page.viewer-active .special-key {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .15rem;
+  min-height: 3.4rem; border-radius: 1rem; font-weight: 700;
+}
+.page.viewer-active .special-key svg { width: 1.25rem; height: 1.25rem; color: var(--leaf); }
+.page.viewer-active .special-key.active svg { color: white; }
+.page.viewer-active .touchpad-label {
+  display: inline-flex; align-items: center; gap: .5rem;
+  padding: 0; background: none; border: 0; color: var(--leaf); font-size: 1rem;
+}
+.page.viewer-active .touchpad-label svg { width: 1.5rem; height: 1.5rem; }
+.page.viewer-active .touchpad-center {
+  display: flex; flex-direction: column; align-items: center; gap: .5rem;
+}
+.page.viewer-active .touchpad-center svg { width: 3rem; height: 3rem; }
+.page.viewer-active .viewer-toolbar { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: .45rem; }
+.page.viewer-active .viewer-toolbar button {
+  flex-direction: column; gap: .3rem; min-height: 4.3rem; padding: .55rem .15rem;
+  border-radius: 1rem; font-size: .82rem; white-space: nowrap;
+}
+.page.viewer-active .viewer-toolbar svg { width: 1.45rem; height: 1.45rem; }
+.page.viewer-active .viewer-toolbar .secondary svg { color: var(--leaf); }
+
+/* v11: プレビュー残差分の解消 */
+.page.viewer-active .header-brand { font-size: 2rem; }
+.page.viewer-active .header-nav a,
+.page.viewer-active .header-nav a[aria-current="page"] { color: var(--leaf); font-weight: 500; font-size: 1rem; }
+.page.viewer-active .screen-viewport { overflow: hidden; border-radius: 1.25rem; }
+.page.viewer-active .screen-view { border-radius: 0; }
+.page.viewer-active .special-keybar { gap: .45rem; }
+.page.viewer-active .touchpad { min-height: clamp(15rem, 36dvh, 26rem); }

@@ -3,7 +3,8 @@
 // Double-click to run; no installation and no runtime dependencies.
 // It listens on 127.0.0.1:17655-17659, pairs with the OneDisplay host page
 // using a 6-digit code, and injects input only while the local user has
-// explicitly allowed remote control (tray menu or --allow-control).
+// explicitly allowed remote control (pairing dialog checkbox, tray
+// menu, or --allow-control).
 package main
 
 import (
@@ -24,7 +25,7 @@ import (
 	"time"
 )
 
-const version = "1.0.0"
+const version = "1.1.0"
 
 var ports = []int{17655, 17656, 17657, 17658, 17659}
 
@@ -543,7 +544,7 @@ func main() {
 	boundPort := ports[0]
 	log.Printf("OneDisplayエージェント待受: 127.0.0.1:%d", boundPort)
 	log.Printf("ペアリングコード: %s", ag.pairingCode)
-	log.Print("共有ページでこのコードを入力し、通知領域のOneDisplayから「リモート操作を許可」を選んでください。")
+	log.Print("共有ページでこのコードを入力し、ダイアログの「リモート操作を許可する」にチェックを入れてください。")
 	showPairDialog(ag.pairingCode)
 
 	mux := http.NewServeMux()

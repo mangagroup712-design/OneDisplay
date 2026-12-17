@@ -211,17 +211,6 @@ func platformListDisplays() []display {
 	return displays
 }
 
-func showPairDialog(code string) {
-	go func() {
-		title, _ := syscall.UTF16PtrFromString("OneDisplay ペアリング")
-		text, _ := syscall.UTF16PtrFromString(
-			"共有側ページに次の6桁コードを入力してください:\n\n" + code +
-				"\n\n通知領域のOneDisplayアイコンから「リモート操作を許可」も選んでください。")
-		// MB_OK | MB_TOPMOST | MB_SETFOREGROUND
-		procMessageBoxW.Call(0, uintptr(unsafe.Pointer(text)), uintptr(unsafe.Pointer(title)), 0x00040000|0x00010000)
-	}()
-}
-
 func showAlertDialog(title, text string) {
 	titlePtr, _ := syscall.UTF16PtrFromString(title)
 	textPtr, _ := syscall.UTF16PtrFromString(text)

@@ -96,7 +96,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
   padding: 1rem 1.6rem; border-radius: 999px; background: rgba(20,12,6,.78); color: #fff7ee;
   border: 1.5px solid rgba(255,255,255,.35); font-size: 1.05rem; z-index: 2; }
 .screen-viewport { width: 100%; aspect-ratio: 16 / 9; overflow: auto; overscroll-behavior: contain; background: #170d20; border-radius: 1rem; touch-action: none; }
-.screen-viewport .screen-view { width: 100%; max-height: none; aspect-ratio: auto; height: 100%; transform-origin: top left; }
+.screen-viewport .screen-view { display: block; width: 100%; max-height: none; aspect-ratio: auto; height: 100%; transform-origin: top left; }
 .zoom-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .35rem; }
 .icon-button { min-height: 2.4rem; background: color-mix(in srgb, white 70%, transparent); color: var(--ink); border: 1.5px solid color-mix(in srgb, var(--ink) 16%, transparent); }
 .special-keybar { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: .25rem; }
@@ -395,8 +395,6 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 #control-request-btn:disabled { opacity: 1; }
 
 /* プレビュー版UIそのまま: 余白・キー・パッド・ツールバーの見た目 */
-.page.viewer-active .reader-shell { width: calc(100% - 1.5rem); max-width: 920px; padding-inline: 0; }
-.page.viewer-active .site-header { width: calc(100% - 1.5rem); max-width: 920px; }
 .page.viewer-active .screen-viewport { border-radius: 1.25rem; }
 .page.viewer-active .special-key {
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .15rem;
@@ -421,10 +419,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .page.viewer-active .viewer-toolbar svg { width: 1.45rem; height: 1.45rem; }
 .page.viewer-active .viewer-toolbar .secondary svg { color: var(--leaf); }
 
-/* v11: プレビュー残差分の解消 */
-.page.viewer-active .header-brand { font-size: 2rem; }
-.page.viewer-active .header-nav a,
-.page.viewer-active .header-nav a[aria-current="page"] { color: var(--leaf); font-weight: 500; font-size: 1rem; }
+/* v11: プレビュー残差分の解消（ヘッダーは他ページと完全同一のため上書きなし） */
 .page.viewer-active .screen-viewport { overflow: hidden; border-radius: 1.25rem; }
 .page.viewer-active .screen-view { border-radius: 0; }
 .page.viewer-active .special-keybar { gap: .45rem; }

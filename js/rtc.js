@@ -1,5 +1,10 @@
 // OneDisplay 共通: WebRTC設定とSDP調整
-export const RTC_CONFIG = { iceServers: [], bundlePolicy: "max-bundle" };
+export const RTC_CONFIG = {
+  iceServers: [
+    { urls: ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"] },
+  ],
+  bundlePolicy: "max-bundle",
+};
 
 // Opusを高音質(ステレオ・高ビットレート・FEC)にする
 export function tuneSdp(sdp) {

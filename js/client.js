@@ -414,9 +414,23 @@ async function addViewer(id) {
   peer.onicecandidate = (event) => {
     if (event.candidate) send(id, { candidate: event.candidate });
   };
-  peer.onconnectionstatechange = () => {
-    if (peer.connectionState === "connected") clearBanner();
-    if (["failed", "closed"].includes(peer.connectionState)) removeViewer(id);
+  let iceRestarts = 0;
+  peer.onconnectionstatechange = async () => {
+    if (peer.connectionState === "connected") { iceRestarts = 0; clearBanner(); }
+    if (peer.connectionState === "closed") removeViewer(id);
+    if (peer.connectionState === "failed" && session?.peers.get(id) === peer) {
+      if (iceRestarts >= 3) { removeViewer(id); return; }
+      iceRestarts += 1;
+      try {
+        const offer = await peer.createOffer({ iceRestart: true });
+        offer.sdp = tuneSdp(offer.sdp);
+        await peer.setLocalDescription(offer);
+        send(id, { sdp: peer.localDescription });
+      } catch (error) {
+        console.warn("ICE再接続に失敗しました。", error);
+        removeViewer(id);
+      }
+    }
   };
 
   for (const track of stream.getTracks()) {

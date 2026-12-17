@@ -13,19 +13,21 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
 
-const version = "1.1.0"
+const version = "1.1.1"
 
 var ports = []int{17655, 17656, 17657, 17658, 17659}
 
@@ -501,6 +503,13 @@ func main() {
 		return
 	}
 	log.SetFlags(log.Ltime)
+	if exe, err := os.Executable(); err == nil {
+		if f, err := os.OpenFile(filepath.Join(filepath.Dir(exe), "onedisplay-agent.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+			defer f.Close()
+			log.SetOutput(io.MultiWriter(os.Stderr, f))
+		}
+	}
+	log.Printf("OneDisplayAgent %s 起動", version)
 	minutes := 60
 	if v := os.Getenv("ONEDISPLAY_CONTROL_MINUTES"); v != "" {
 		fmt.Sscanf(v, "%d", &minutes)

@@ -72,7 +72,7 @@ function setAgentStatus(state, detail) {
   $("agent-status").textContent = state === "connected"
     ? `ネイティブエージェントに接続済み: ${detail || ""}`
     : state === "control-disabled"
-      ? "操作するにはWindows通知領域のOneDisplayアイコンから「リモート操作を許可」を選んでください。"
+      ? "操作するにはエージェントのダイアログで「リモート操作を許可する」にチェックを入れてください（通知領域のアイコンからも許可できます）。"
       : `ネイティブエージェント: ${detail || "接続できません"}`;
   for (const id of session.grants) sendControl(id, {
     t: "agent-status",

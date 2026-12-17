@@ -1,4 +1,4 @@
-const VERSION = "v26";
+const VERSION = "v27";
 const CACHE = `onedisplay-${VERSION}`;
 const SHELL = [
   "/", "/client.html", "/join.html", "/faq.html", "/404.html",
@@ -73,7 +73,10 @@ self.addEventListener("fetch", (event) => {
   if (requestUrl.pathname.startsWith("/api/")) return;
   if (requestUrl.origin !== self.location.origin && !RUNTIME_ORIGINS.includes(requestUrl.origin)) return;
 
+  // HTML/JS/CSSは常にネットワーク優先。旧JSと新HTMLのような
+  // バージョン混在で画面が映らなくなる事故を防ぐ（オフライン時はキャッシュ）。
+  const isCode = /\.(?:html|js|css)$/.test(requestUrl.pathname);
   event.respondWith(
-    req.mode === "navigate" ? networkFirst(req) : staleWhileRevalidate(req),
+    req.mode === "navigate" || isCode ? networkFirst(req) : staleWhileRevalidate(req),
   );
 });

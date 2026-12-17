@@ -736,20 +736,17 @@ async function join() {
       if (event.candidate) send({ candidate: event.candidate });
     };
     peer.ontrack = (event) => {
-      if ("jitterBufferTarget" in event.receiver) {
-        try {
-          event.receiver.jitterBufferTarget = 0;
-        } catch (error) {
-          console.warn("ジッターバッファの目標値を設定できませんでした。", error);
-        }
-      }
-      if (event.streams[0]) {
-        remoteStream = event.streams[0];
-      } else {
-        remoteStream ??= new MediaStream();
+      // jitterBufferTarget=0 は環境によって映像フレームが一切出なくなる
+      // ことがあるため設定しない（既定のジッターバッファに任せる）。
+      // ストリームは自前で1本に統一し、届いたトラックを必ず足す。
+      // event.streams 任せだと、音声が先に届いた場合などに映像トラックが
+      // video 要素側へ反映されず黒画面のままになる経路があった。
+      remoteStream ??= new MediaStream();
+      if (!remoteStream.getTracks().includes(event.track)) {
         remoteStream.addTrack(event.track);
       }
       if (video.srcObject !== remoteStream) video.srcObject = remoteStream;
+      event.track.addEventListener("unmute", () => attemptPlay());
       if (event.track.kind === "audio" && !userUnmuted) $("unmute-btn").classList.remove("hidden");
       setStatus("映像を受信しています");
       attemptPlay();
@@ -926,6 +923,16 @@ $("play-overlay").addEventListener("click", () => {
   attemptPlay();
 });
 video.addEventListener("loadedmetadata", attemptPlay);
+video.addEventListener("stalled", () => { if (connection && video.paused) attemptPlay(); });
+video.addEventListener("waiting", () => { if (connection && video.paused) attemptPlay(); });
+// 再生が止まったまま黒画面で固まる状態を検知して復旧する見張り。
+// 接続中なのに映像が一時停止していたら再生を再試行する。
+window.setInterval(() => {
+  if (!connection || !remoteStream) return;
+  if (video.srcObject !== remoteStream) video.srcObject = remoteStream;
+  const hasLiveVideo = remoteStream.getVideoTracks().some((t) => t.readyState === "live");
+  if (hasLiveVideo && video.paused) attemptPlay();
+}, 1000);
 video.addEventListener("canplay", () => {
   if (video.paused && connection) attemptPlay();
 });

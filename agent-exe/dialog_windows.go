@@ -7,6 +7,7 @@ package main
 // The tray menu still offers the same toggle for after the dialog closes.
 
 import (
+	"log"
 	"runtime"
 	"sync"
 	"syscall"
@@ -20,7 +21,7 @@ var (
 	procSetWindowTextW   = user32.NewProc("SetWindowTextW")
 	procLoadCursorW      = user32.NewProc("LoadCursorW")
 	procAdjustWindowRect = user32.NewProc("AdjustWindowRect")
-	procCreateFontW      = user32.NewProc("CreateFontW")
+	procCreateFontW      = syscall.NewLazyDLL("gdi32.dll").NewProc("CreateFontW")
 	procGetStockObject   = syscall.NewLazyDLL("gdi32.dll").NewProc("GetStockObject")
 	procOpenClipboard    = user32.NewProc("OpenClipboard")
 	procCloseClipboard   = user32.NewProc("CloseClipboard")
@@ -45,6 +46,7 @@ const (
 	ssLeft       = 0x00000000
 
 	wmDestroy  = 0x0002
+	wmUser     = 0x0400
 	wmClose    = 0x0010
 	wmCommand  = 0x0111
 	wmSetFont  = 0x0030
@@ -131,10 +133,12 @@ func pairDialogWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr
 			}
 			return 0
 		case idOK:
+			procPostMessageW.Call(hwnd, wmUser+1, 0, 0)
 			procDestroyWindow.Call(hwnd)
 			return 0
 		}
 	case wmClose:
+		procPostMessageW.Call(hwnd, wmUser+1, 0, 0)
 		procDestroyWindow.Call(hwnd)
 		return 0
 	case wmDestroy:
@@ -143,7 +147,6 @@ func pairDialogWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr
 			pairDialogHwnd = 0
 		}
 		pairDialogMu.Unlock()
-		procPostQuitMessage.Call(0)
 		return 0
 	}
 	ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
@@ -162,6 +165,11 @@ func showPairDialog(code string) {
 		procPostMessageW.Call(previous, wmClose, 0, 0)
 	}
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("ペアリングダイアログでパニック: %v", r)
+			}
+		}()
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 
@@ -200,8 +208,10 @@ func showPairDialog(code string) {
 			uintptr(x), uintptr(y), uintptr(width), uintptr(height),
 			0, 0, hInstance, 0)
 		if hwnd == 0 {
+			log.Print("ペアリングダイアログを作成できませんでした")
 			return
 		}
+		log.Print("ペアリングダイアログを表示しました")
 		pairDialogMu.Lock()
 		pairDialogHwnd = hwnd
 		pairDialogMu.Unlock()
@@ -227,7 +237,15 @@ func showPairDialog(code string) {
 		enabled := ag.controlEnabled
 		ag.mu.Unlock()
 		check := createControl("BUTTON", "リモート操作を許可する",
-			bsAutoCheck|wsTabStop, 20, 108, 360, 24, hwnd, idCheck, hInstance)
+			bsAutoCheck|wsTabStop, 20, 104, 360, 36, hwnd, idCheck, hInstance)
+		if check != 0 {
+			checkFontHeight := int32(-24)
+			bigFont, _, _ := procCreateFontW.Call(
+				uintptr(checkFontHeight), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, 0)
+			if bigFont != 0 {
+				procSendMessageW.Call(check, wmSetFont, bigFont, 1)
+			}
+		}
 		if check != 0 && enabled {
 			procSendMessageW.Call(check, bmSetCheck, bstChecked, 0)
 		}
@@ -242,6 +260,11 @@ func showPairDialog(code string) {
 		for {
 			ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 			if int32(ret) <= 0 {
+				log.Printf("ペアリングダイアログのメッセージループ終了: ret=%d", int32(ret))
+				break
+			}
+			if msg.message == wmUser+1 {
+				log.Print("ペアリングダイアログを閉じました（エージェントは通知領域で待機を続けます）")
 				break
 			}
 			procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))

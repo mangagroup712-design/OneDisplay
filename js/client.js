@@ -74,11 +74,6 @@ function setAgentStatus(state, detail) {
     : state === "control-disabled"
       ? "操作するにはエージェントのダイアログで「リモート操作を許可する」にチェックを入れてください（通知領域のアイコンからも許可できます）。"
       : `ネイティブエージェント: ${detail || "接続できません"}`;
-  for (const id of session.grants) sendControl(id, {
-    t: "agent-status",
-    state: session.agentConnected ? "connected" : "error",
-    detail: detail || "エージェントの状態を確認してください",
-  });
   updateControlUi();
 }
 
@@ -203,6 +198,18 @@ function updateControlChecklist() {
   }));
 }
 
+function broadcastAgentStatus() {
+  if (!session) return;
+  const ready = Boolean(session.agentConnected && session.controlEnabled);
+  for (const id of session.peers.keys()) sendControl(id, {
+    t: "agent-status",
+    state: ready ? "connected" : "error",
+    detail: ready ? "操作用エージェントに接続済み"
+      : !session.controlEnabled ? "共有側の「リモート操作を許可する」がOFFです"
+      : "共有側のエージェント許可がOFFです",
+  });
+}
+
 function updateControlUi() {
   const switchInput = $("control-switch");
   switchInput.disabled = !session?.pinConfigured;
@@ -216,6 +223,7 @@ function updateControlUi() {
     : "リモート操作は許可されていません";
   updateControlChecklist();
   updateViewerResolutions();
+  broadcastAgentStatus();
 }
 
 function updateViewerResolutions() {
@@ -297,9 +305,7 @@ function approveControlRequest(approved) {
   session.grants.add(id);
   sendControl(id, { t: "control-grant" });
   sendAgent({ t: "grant", viewer: id });
-  sendControl(id, session.agentConnected
-    ? { t: "agent-status", state: "connected", detail: "操作用エージェントに接続済み" }
-    : { t: "agent-status", state: "none", detail: "共有側に操作用エージェントがありません" });
+  broadcastAgentStatus();
   updateControlUi();
 }
 
@@ -405,9 +411,7 @@ async function addViewer(id) {
   session.channels.set(id, channels);
   session.viewerInfo.set(id, { viewport: null, caps: null, limits: {} });
   channels.ctrl.onmessage = (event) => receiveControlMessage(id, "ctrl", event.data);
-  channels.ctrl.onopen = () => sendControl(id, session.agentConnected
-    ? { t: "agent-status", state: "connected", detail: "操作用エージェントに接続済み" }
-    : { t: "agent-status", state: "none", detail: "共有側に操作用エージェントがありません" });
+  channels.ctrl.onopen = () => broadcastAgentStatus();
   channels.reliable.onmessage = (event) => receiveControlMessage(id, "input-reliable", event.data);
   channels.fast.onmessage = (event) => receiveControlMessage(id, "input-fast", event.data);
   updateCount();
@@ -614,6 +618,12 @@ function stop() {
 }
 
 $("start-btn").addEventListener("click", start);
+$("pin-input").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") { event.preventDefault(); start(); }
+});
+$("agent-code-input").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") { event.preventDefault(); $("agent-pair-submit").click(); }
+});
 $("stop-btn").addEventListener("click", stop);
 $("control-switch").addEventListener("change", () => {
   if (!session) return;

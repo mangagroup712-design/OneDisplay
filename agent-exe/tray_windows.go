@@ -206,10 +206,12 @@ func runTray() {
 	}
 	updateTray()
 
+	log.Print("通知領域アイコンを表示し、待機中です")
 	var msg winMsg
 	for {
 		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 		if int32(ret) <= 0 {
+			log.Printf("トレイのメッセージループ終了: ret=%d msg=%d", int32(ret), msg.message)
 			break
 		}
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))

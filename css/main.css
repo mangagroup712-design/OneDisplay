@@ -424,3 +424,25 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .page.viewer-active .screen-view { border-radius: 0; }
 .page.viewer-active .special-keybar { gap: .45rem; }
 .page.viewer-active .touchpad { min-height: clamp(15rem, 36dvh, 26rem); }
+
+/* 操作許可前（モバイル）: ツールバーの文字はみ出しと余白を解消 */
+@media (max-width: 640px) {
+  .page.viewer-active .reader-shell { width: calc(100% - 1.5rem); }
+  .page.viewer-active .viewer-toolbar { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .page.viewer-active .viewer-toolbar button {
+    min-height: 3.9rem; padding: .5rem .25rem; font-size: .85rem;
+    overflow: hidden;
+  }
+}
+
+/* 操作リクエストのグレーアウトと、許可チェックボックスの押しやすさ */
+#control-request-btn:disabled { opacity: .45; filter: grayscale(1); cursor: not-allowed; }
+#control-request-btn.granted:disabled { opacity: 1; filter: none; cursor: default; }
+.check {
+  display: flex; align-items: center; gap: .65rem;
+  padding: .7rem .2rem; font-size: 1.05rem; font-weight: 600; cursor: pointer;
+}
+.check input[type="checkbox"] {
+  width: 1.7rem; height: 1.7rem; flex: none; margin: 0;
+  accent-color: var(--leaf); cursor: pointer;
+}

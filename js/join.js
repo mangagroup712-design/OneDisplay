@@ -122,15 +122,19 @@ function updateControlStatusText() {
 function clearControlRequestTimer() {
   window.clearTimeout(controlRequestTimer);
   controlRequestTimer = 0;
-  $("control-request-btn").disabled = false;
+  refreshRequestButton();
 }
 
 const CONTROL_ICONS = {
   request: '<rect x="7" y="3" width="10" height="18" rx="5"/><path d="M12 7v3"/>',
   granted: '<circle cx="12" cy="12" r="9"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/>',
 };
+function refreshRequestButton() {
+  $("control-request-btn").disabled = controlGranted ? true : !agentReady;
+}
 function setControlButton(granted) {
   const btn = $("control-request-btn");
+  btn.classList.toggle("granted", granted);
   btn.querySelector("svg").innerHTML = granted ? CONTROL_ICONS.granted : CONTROL_ICONS.request;
   btn.querySelector("span").textContent = granted ? "操作中" : "操作リクエスト";
 }
@@ -164,8 +168,8 @@ function receiveControlMessage(raw) {
     $("special-keybar").classList.add("hidden");
     $("touchpad").classList.add("hidden");
     $("control-request-btn").classList.remove("hidden");
-    $("control-request-btn").disabled = false;
     setControlButton(false);
+    refreshRequestButton();
   } else if (message.t === "control-revoke") {
     releaseLatchedSpecialKeys();
     setControlGranted(false);
@@ -177,10 +181,11 @@ function receiveControlMessage(raw) {
     $("special-keybar").classList.add("hidden");
     $("touchpad").classList.add("hidden");
     $("control-request-btn").classList.remove("hidden");
-    $("control-request-btn").disabled = false;
     setControlButton(false);
+    refreshRequestButton();
   } else if (message.t === "agent-status") {
     agentReady = message.state === "connected";
+    refreshRequestButton();
     updateControlStatusText();
     $("agent-status").textContent = message.state === "none"
       ? "共有側に操作用エージェントがありません。操作入力は送信されません。"
@@ -775,8 +780,8 @@ async function join() {
         setStatus("接続しました");
         clearBanner();
         $("control-request-btn").classList.remove("hidden");
-        $("control-request-btn").disabled = false;
         setControlButton(false);
+        refreshRequestButton();
         window.clearInterval(statsTimer);
         statsTimer = window.setInterval(updateStats, 1500);
       } else if (peer.connectionState === "disconnected") {
@@ -806,6 +811,11 @@ async function join() {
     $("viewer-panel").classList.remove("hidden");
     document.querySelector(".page")?.classList.add("viewer-active");
     setStatus("共有側からの映像を待っています…");
+    window.setTimeout(() => {
+      if (connection?.peer === peer && video.videoWidth === 0) {
+        showBanner("映像が届いていません。同じWi-Fiか確認し、Vivaldiの場合は設定のプライバシーでWebRTCのIP処理が「Disable Non-Proxied UDP」になっていないか確認してください。Chromeやスマホのブラウザーでも試せます。");
+      }
+    }, 12000);
     if (window.ResizeObserver) {
       resizeObserver = new ResizeObserver(sendViewport);
       resizeObserver.observe(video);
@@ -875,6 +885,11 @@ $("room-input").addEventListener("input", () => {
 });
 $("room-input").addEventListener("blur", checkRoom);
 $("join-btn").addEventListener("click", join);
+for (const id of ["room-input", "pin-input"]) {
+  $(id).addEventListener("keydown", (event) => {
+    if (event.key === "Enter") { event.preventDefault(); join(); }
+  });
+}
 $("leave-btn").addEventListener("click", () => leave());
 $("control-request-btn").addEventListener("click", () => {
   if (connection?.channels.get("ctrl")?.readyState !== "open") {
@@ -887,7 +902,7 @@ $("control-request-btn").addEventListener("click", () => {
   window.clearTimeout(controlRequestTimer);
   controlRequestTimer = window.setTimeout(() => {
     controlRequestTimer = 0;
-    $("control-request-btn").disabled = false;
+    refreshRequestButton();
     if (!controlGranted) {
       $("control-status").textContent = "共有側から応答がありません。共有側で「リモート操作を許可する」がONか確認して、もう一度リクエストしてください。";
     }

@@ -22,12 +22,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
 )
 
-const version = "1.1.1"
+const version = "1.1.4"
 
 var ports = []int{17655, 17656, 17657, 17658, 17659}
 
@@ -507,6 +508,7 @@ func main() {
 		if f, err := os.OpenFile(filepath.Join(filepath.Dir(exe), "onedisplay-agent.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
 			defer f.Close()
 			log.SetOutput(io.MultiWriter(os.Stderr, f))
+			debug.SetCrashOutput(f, debug.CrashOptions{})
 		}
 	}
 	log.Printf("OneDisplayAgent %s 起動", version)

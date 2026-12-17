@@ -28,7 +28,7 @@
         </div>
         <p class="lede">共有側に表示された6桁の部屋番号を入力してください。</p>
         <div class="reader-card">
-          <section id="join-card" class="file-card">
+          <form id="join-card" class="file-card">
             <label class="pin-field" for="room-input">
               部屋番号
               <input id="room-input" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="123456" />
@@ -37,8 +37,8 @@
               PIN
               <input id="pin-input" type="password" inputmode="numeric" pattern="[0-9]*" minlength="6" maxlength="8" autocomplete="current-password" />
             </label>
-            <button class="primary" id="join-btn" type="button">接続</button>
-          </section>
+            <button class="primary" id="join-btn" type="submit">接続</button>
+          </form>
           <section id="viewer-panel" class="hidden file-card" aria-label="共有画面">
             <div class="sr-only">
               <strong id="status" role="status">接続しています…</strong>
@@ -48,6 +48,7 @@
               <div class="screen-viewport">
                 <video id="screen" class="screen-view" autoplay playsinline muted></video>
                 <button id="play-overlay" class="play-overlay hidden" type="button">▶ タップして再生</button>
+                <div id="blackout" class="blackout hidden" role="status">配信を切り替え中…</div>
               </div>
             </div>
             <div id="special-keybar" class="special-keybar hidden" aria-label="特殊キー">

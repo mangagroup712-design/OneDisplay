@@ -194,6 +194,8 @@ function receiveControlMessage(raw) {
         : message.detail === "エージェント側の操作許可がOFFです"
           ? "共有側でWindows通知領域のOneDisplayから操作許可を有効にしてください。"
           : `操作用エージェントの状態: ${message.detail || message.state}`;
+  } else if (message.t === "blackout") {
+    $("blackout").classList.toggle("hidden", !message.on);
   } else if (message.t === "ping") {
     sendOnChannel("ctrl", { t: "pong", ts: message.ts });
   }
@@ -884,7 +886,7 @@ $("room-input").addEventListener("input", () => {
   $("room-input").value = $("room-input").value.replace(/\D/g, "").slice(0, 6);
 });
 $("room-input").addEventListener("blur", checkRoom);
-$("join-btn").addEventListener("click", join);
+$("join-card").addEventListener("submit", (event) => { event.preventDefault(); join(); });
 for (const id of ["room-input", "pin-input"]) {
   $(id).addEventListener("keydown", (event) => {
     if (event.key === "Enter") { event.preventDefault(); join(); }

@@ -212,11 +212,12 @@ function broadcastAgentStatus() {
 
 function updateControlUi() {
   const switchInput = $("control-switch");
+  $("control-switch-label").classList.toggle("hidden", !session?.pinConfigured);
   switchInput.disabled = !session?.pinConfigured;
   switchInput.checked = Boolean(session?.controlEnabled);
   $("control-hint").textContent = session?.pinConfigured
     ? "PINを設定した部屋です。許可要求は毎回この画面で確認します。"
-    : "リモート操作を有効にするには、共有を停止してPINを設定し直してください。";
+    : "PINなしのためリモート操作は利用できません。使う場合は共有を停止してPINを設定し直してください。";
   $("control-indicator").classList.toggle("hidden", !session?.grants.size);
   $("control-indicator").textContent = session?.grants.size
     ? `リモート操作を許可中: ${session.grants.size}台`
@@ -476,6 +477,76 @@ function removeViewer(id) {
   updateCount();
 }
 
+function onStreamEnded() { stop(); }
+
+async function switchStream() {
+  if (!session || !stream) return;
+  const button = $("switch-btn");
+  button.disabled = true;
+  const oldStream = stream;
+  const blackCanvas = document.createElement("canvas");
+  blackCanvas.width = 640; blackCanvas.height = 360;
+  const ctx = blackCanvas.getContext("2d");
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, 640, 360);
+  const blackTrack = blackCanvas.captureStream(5).getVideoTracks()[0];
+  const senderKinds = new Map();
+  for (const peer of session.peers.values()) {
+    for (const sender of peer.getSenders()) {
+      if (sender.track) senderKinds.set(sender, sender.track.kind);
+    }
+  }
+  const replaceAll = async (kind, track) => {
+    for (const [sender, senderKind] of senderKinds) {
+      if (senderKind === kind) {
+        try { await sender.replaceTrack(track); } catch (error) { console.warn("トラック差し替え失敗", error); }
+      }
+    }
+  };
+  for (const id of session.peers.keys()) sendControl(id, { t: "blackout", on: true });
+  await replaceAll("video", blackTrack);
+  await replaceAll("audio", null);
+  try {
+    const profile = session.profile;
+    const next = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: profile.fps, max: profile.fps }, displaySurface: "monitor", cursor: "always" },
+      audio: $("audio-input").checked
+        ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false } : false,
+      systemAudio: "include",
+      surfaceSwitching: "include",
+    });
+    const nextVideo = next.getVideoTracks()[0];
+    if (nextVideo) {
+      nextVideo.contentHint = profile.hint;
+      nextVideo.addEventListener("ended", onStreamEnded);
+      nextVideo.addEventListener("configurationchange", () => {
+        if (currentControlBlockReason() === "not-monitor") revokeAll();
+      });
+    }
+    stream = next;
+    $("preview").srcObject = next;
+    await replaceAll("video", nextVideo ?? null);
+    await replaceAll("audio", next.getAudioTracks()[0] ?? null);
+    for (const track of oldStream.getTracks()) {
+      track.removeEventListener("ended", onStreamEnded);
+      track.stop();
+    }
+    if (currentControlBlockReason() === "not-monitor" && session.grants.size) revokeAll();
+    updateControlChecklist();
+    clearBanner();
+  } catch (error) {
+    // キャンセル時は元の配信へ戻す
+    await replaceAll("video", oldStream.getVideoTracks()[0] ?? null);
+    await replaceAll("audio", oldStream.getAudioTracks()[0] ?? null);
+    if (error.name !== "NotAllowedError") {
+      showBanner(`配信を切り替えられませんでした: ${error.message}`);
+    }
+  } finally {
+    blackTrack.stop();
+    for (const id of session?.peers.keys() ?? []) sendControl(id, { t: "blackout", on: false });
+    button.disabled = false;
+  }
+}
+
 async function start() {
   if (!navigator.mediaDevices?.getDisplayMedia) {
     showBanner("このブラウザーは画面共有に対応していません。パソコンの最新ブラウザーをお試しください。");
@@ -521,7 +592,7 @@ async function start() {
   const videoTrack = stream.getVideoTracks()[0];
   if (videoTrack) {
     videoTrack.contentHint = profile.hint;
-    videoTrack.addEventListener("ended", stop, { once: true });
+    videoTrack.addEventListener("ended", onStreamEnded);
   }
   $("preview").srcObject = stream;
 
@@ -617,7 +688,7 @@ function stop() {
   clearBanner();
 }
 
-$("start-btn").addEventListener("click", start);
+$("start-form").addEventListener("submit", (event) => { event.preventDefault(); start(); });
 $("pin-input").addEventListener("keydown", (event) => {
   if (event.key === "Enter") { event.preventDefault(); start(); }
 });
@@ -625,6 +696,7 @@ $("agent-code-input").addEventListener("keydown", (event) => {
   if (event.key === "Enter") { event.preventDefault(); $("agent-pair-submit").click(); }
 });
 $("stop-btn").addEventListener("click", stop);
+$("switch-btn").addEventListener("click", switchStream);
 $("control-switch").addEventListener("change", () => {
   if (!session) return;
   session.controlEnabled = $("control-switch").checked && session.pinConfigured;
@@ -642,7 +714,8 @@ $("agent-pair-btn").addEventListener("click", () => {
   $("agent-dialog").showModal();
 });
 $("agent-pair-cancel").addEventListener("click", () => $("agent-dialog").close());
-$("agent-pair-submit").addEventListener("click", () => {
+$("agent-form").addEventListener("submit", (event) => {
+  event.preventDefault();
   const code = $("agent-code-input").value.replace(/\D/g, "").slice(0, 6);
   if (!/^\d{6}$/.test(code)) {
     showBanner("ペアリングコードは6桁で入力してください。");

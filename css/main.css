@@ -446,3 +446,55 @@ button:disabled { opacity: .45; cursor: not-allowed; }
   width: 1.7rem; height: 1.7rem; flex: none; margin: 0;
   accent-color: var(--leaf); cursor: pointer;
 }
+
+/* チェックボックスをデザイン言語に統一（クリーム地・オレンジ・角丸） */
+.check {
+  display: flex; align-items: center; gap: .7rem;
+  padding: .65rem .8rem; border-radius: .9rem;
+  background: color-mix(in srgb, white 55%, transparent);
+  border: 1.5px solid color-mix(in srgb, var(--ink) 14%, transparent);
+  font-size: 1rem; font-weight: 600; cursor: pointer;
+  transition: border-color .15s ease, background .15s ease;
+}
+.check:hover { border-color: color-mix(in srgb, var(--leaf) 55%, transparent); }
+.check:has(input:checked) {
+  background: color-mix(in srgb, var(--lime) 32%, white);
+  border-color: var(--leaf);
+}
+.check input[type="checkbox"] {
+  appearance: none; -webkit-appearance: none;
+  width: 1.65rem; height: 1.65rem; flex: none; margin: 0;
+  border-radius: .5rem; cursor: pointer; position: relative;
+  background: var(--foam);
+  border: 2px solid color-mix(in srgb, var(--ink) 35%, transparent);
+  transition: background .15s ease, border-color .15s ease;
+}
+.check input[type="checkbox"]:checked {
+  background: var(--leaf); border-color: var(--leaf);
+}
+.check input[type="checkbox"]:checked::after {
+  content: ""; position: absolute; left: 50%; top: 46%;
+  width: .42rem; height: .78rem;
+  border: solid #fff; border-width: 0 .22rem .22rem 0;
+  transform: translate(-50%, -50%) rotate(45deg);
+}
+.check input[type="checkbox"]:focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--leaf) 45%, transparent);
+  outline-offset: 2px;
+}
+.check input[type="checkbox"]:disabled { opacity: .45; cursor: not-allowed; }
+
+/* 配信切り替え中のブラックアウト */
+.screen-viewport { position: relative; }
+.blackout {
+  position: absolute; inset: 0; z-index: 3;
+  display: grid; place-items: center;
+  background: #000; color: #fff; font-weight: 600; letter-spacing: .08em;
+}
+.blackout.hidden { display: none; }
+
+/* フォーム化に伴うレイアウト維持 */
+#start-form, #join-card, #agent-form { display: grid; gap: inherit; }
+#join-card { gap: .9rem; }
+#start-form { gap: .9rem; }
+#agent-form { gap: .9rem; }

@@ -18,6 +18,19 @@ let controlGranted = false;
 let joining = false;
 let blackoutActive = false;
 const pressedPhysicalKeys = new Set();
+// 解放世代。releaseAllInputs のたびに進め、古い長押しタイマーの
+// down送信を無効化する。
+let inputGeneration = 0;
+const pendingInputTimers = new Set();
+function setInputTimer(fn, ms) {
+  const generation = inputGeneration;
+  const id = window.setTimeout(() => {
+    pendingInputTimers.delete(id);
+    if (generation === inputGeneration) fn();
+  }, ms);
+  pendingInputTimers.add(id);
+  return id;
+}
 
 function setControlGranted(granted) {
   controlGranted = granted;
@@ -72,6 +85,11 @@ function sendInput(message, channel = "reliable") {
 
 // 許可を落とす前に、押下中のキーとボタンをすべて解放する。
 function releaseAllInputs() {
+  inputGeneration++;
+  for (const id of pendingInputTimers) window.clearTimeout(id);
+  pendingInputTimers.clear();
+  for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
+  activePointers.clear();
   if (!controlGranted) return;
   for (const code of latchedSpecialKeys) sendInput({ t: "key", code, down: false });
   latchedSpecialKeys.clear();
@@ -142,6 +160,7 @@ function updateControlStatusText() {
 function clearControlRequestTimer() {
   window.clearTimeout(controlRequestTimer);
   controlRequestTimer = 0;
+  controlRequestPending = false;
   refreshRequestButton();
 }
 
@@ -149,14 +168,30 @@ const CONTROL_ICONS = {
   request: '<rect x="7" y="3" width="10" height="18" rx="5"/><path d="M12 7v3"/>',
   granted: '<circle cx="12" cy="12" r="9"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/>',
 };
+let controlRequestPending = false;
 function refreshRequestButton() {
-  $("control-request-btn").disabled = controlGranted ? true : !agentReady;
+  // リクエスト可否と実操作可否を分離する。エージェント未準備でも
+  // 要求は送れる（承認後に準備が済めば操作が始まる）。
+  $("control-request-btn").disabled = controlGranted || controlRequestPending
+    || connection?.channels.get("ctrl")?.readyState !== "open";
 }
 function setControlButton(granted) {
   const btn = $("control-request-btn");
   btn.classList.toggle("granted", granted);
   btn.querySelector("svg").innerHTML = granted ? CONTROL_ICONS.granted : CONTROL_ICONS.request;
   btn.querySelector("span").textContent = granted ? "操作中" : "操作リクエスト";
+}
+function resetControlUi(statusText) {
+  releaseAllInputs();
+  setControlGranted(false);
+  clearControlRequestTimer();
+  if (statusText) $("control-status").textContent = statusText;
+  $("keyboard-btn").classList.add("hidden");
+  $("special-keybar").classList.add("hidden");
+  $("touchpad").classList.add("hidden");
+  $("control-request-btn").classList.remove("hidden");
+  setControlButton(false);
+  refreshRequestButton();
 }
 function receiveControlMessage(raw) {
   if (typeof raw !== "string" || new TextEncoder().encode(raw).byteLength > 1024) return;
@@ -219,10 +254,10 @@ function receiveControlMessage(raw) {
       : message.state === "connected"
         ? "共有側の操作用エージェントに接続しています。"
         : reasonText || `操作用エージェントの状態: ${message.detail || message.state}`;
-    if (!controlGranted && !agentReady && reasonText) {
-      $("control-status").textContent = `操作リクエストはまだ送れません。${reasonText}`;
-    } else if (!controlGranted && agentReady) {
-      $("control-status").textContent = "操作リクエストを送れます。";
+    if (!controlGranted && !controlRequestPending) {
+      $("control-status").textContent = agentReady
+        ? "操作リクエストを送れます。"
+        : `操作リクエストは送れます。ただし操作開始には共有側の準備が必要です。${reasonText || "共有側のエージェント準備（ペアリング／トレイ許可）が済むまで操作は始まりません。"}`;
     }
   } else if (message.t === "blackout") {
     blackoutActive = Boolean(message.on);
@@ -309,7 +344,7 @@ function installPointerControls() {
       if (activePointers.size === 1) {
         // 長押しで初めてボタンを押す（ドラッグ開始）。ただのドラッグ移動では
         // ボタンを押さないので、カーソル移動中に誤ってドラッグにならない。
-        pointer.timer = window.setTimeout(() => {
+        pointer.timer = setInputTimer(() => {
           if (!activePointers.has(event.pointerId) || pointer.moved) return;
           pointer.button = 0;
           sendInput({ t: "down", btn: 0, ...pointer.point });
@@ -434,11 +469,13 @@ function setupKeyboardInput() {
   input.addEventListener("keydown", (event) => {
     if (event.isComposing || compositionActive || !controlGranted) return;
     event.preventDefault();
+    pressedPhysicalKeys.add(event.code);
     sendInput({ t: "key", code: event.code, down: true });
   });
   input.addEventListener("keyup", (event) => {
     if (event.isComposing || compositionActive || !controlGranted) return;
     event.preventDefault();
+    pressedPhysicalKeys.delete(event.code);
     sendInput({ t: "key", code: event.code, down: false });
   });
   input.addEventListener("compositionstart", () => { compositionActive = true; });
@@ -511,7 +548,7 @@ function installScreenControls() {
           item.moved = true;
         }
       } else if (controlGranted && touch.point) {
-        touch.timer = window.setTimeout(() => {
+        touch.timer = setInputTimer(() => {
           if (!touches.has(event.pointerId) || touch.moved || touches.size !== 1) return;
           touch.button = 0;
           sendInput({ t: "down", btn: 0, ...touch.point });
@@ -665,6 +702,7 @@ async function checkRoom() {
       return;
     }
     $("pin-field").classList.toggle("hidden", !result.pinRequired);
+    if (!result.pinRequired) $("pin-input").value = "";
     clearBanner();
   } catch (error) {
     if (seq === checkRoomSeq) showBanner(error.message || "部屋を確認できませんでした。");
@@ -694,10 +732,12 @@ function send(data) {
 }
 
 async function receiveSignal(peer, data) {
+  if (!connection || connection.peer !== peer) return;
   try {
     if (data.sdp) {
       if (data.sdp.type !== "offer") return;
       await peer.setRemoteDescription(data.sdp);
+      if (!connection || connection.peer !== peer) return;
       const pending = connection.pendingCandidates.splice(0);
       for (const candidate of pending) {
         try { await peer.addIceCandidate(candidate); } catch {}
@@ -792,6 +832,8 @@ async function joinInner() {
 
   const button = $("join-btn");
   button.disabled = true;
+  window.clearTimeout(checkRoomTimer);
+  checkRoomSeq++;
   try {
     const result = await api("/api/join", { room, pin });
     connection = {
@@ -836,7 +878,7 @@ async function joinInner() {
       connection.channels.set(key, channel);
       if (key === "ctrl") {
         channel.onmessage = (message) => receiveControlMessage(message.data);
-        channel.onopen = sendViewport;
+        channel.onopen = () => { sendViewport(); refreshRequestButton(); };
       }
       channel.onclose = () => {
         if (connection?.channels.get(key) === channel) connection.channels.delete(key);
@@ -854,9 +896,10 @@ async function joinInner() {
         statsTimer = window.setInterval(updateStats, 1500);
       } else if (peer.connectionState === "disconnected") {
         setStatus("接続が不安定です。再接続しています…");
-      } else if (peer.connectionState === "failed") {
+      } else if (peer.connectionState === "failed" || peer.connectionState === "closed") {
         setStatus("接続できませんでした");
-        showBanner("端末間の接続に失敗しました。同じWi-Fiと、Wi-Fiの端末間通信が許可されていることを確認してください。mDNS名を使うネットワークや端末隔離では接続できない場合があります。");
+        resetControlUi("接続が切れました。退出して入り直してください。");
+        showBanner("端末間の接続に失敗しました。TURNサーバーを使わないため、対称NATや端末隔離のあるネットワークでは接続できない場合があります。同じWi-Fiか確認し、退出して再参加してください。");
       }
     };
 
@@ -895,8 +938,10 @@ async function joinInner() {
     }
     sendViewport();
   } catch (error) {
+    // 接続オブジェクト作成後の例外でセッションを残さない。
+    if (connection) leave(false);
     if (/PIN/.test(error.message || "")) $("pin-field").classList.remove("hidden");
-    showBanner(error.message || "部屋に接続できませんでした。");
+    showBanner(error.message || "部屋に接続できませんでした。再試行できます。");
   } finally {
     button.disabled = false;
   }
@@ -964,6 +1009,7 @@ function leave(notify = true) {
 
 let checkRoomTimer = 0;
 $("room-input").addEventListener("input", () => {
+  checkRoomSeq++; // 入力変更で古い部屋確認応答を無効化する
   $("room-input").value = $("room-input").value.replace(/\D/g, "").slice(0, 6);
   $("pin-input").value = "";
   $("pin-field").classList.add("hidden");
@@ -986,11 +1032,13 @@ $("control-request-btn").addEventListener("click", () => {
     return;
   }
   sendOnChannel("ctrl", { t: "control-request" });
-  $("control-request-btn").disabled = true;
+  controlRequestPending = true;
+  refreshRequestButton();
   $("control-status").textContent = "共有側の承認を待っています。共有側画面のダイアログで許可してもらってください。";
   window.clearTimeout(controlRequestTimer);
   controlRequestTimer = window.setTimeout(() => {
     controlRequestTimer = 0;
+    controlRequestPending = false;
     refreshRequestButton();
     if (!controlGranted) {
       $("control-status").textContent = "共有側から応答がありません。共有側で「リモート操作を許可する」がONか確認して、もう一度リクエストしてください。";
@@ -1075,6 +1123,7 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 window.addEventListener("resize", sendViewport);
+window.addEventListener("blur", () => releaseAllInputs());
 installPointerControls();
 setupKeyboardInput();
 setupDocumentKeyboard();

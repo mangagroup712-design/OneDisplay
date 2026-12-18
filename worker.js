@@ -140,6 +140,7 @@ export class Room {
     this.connections = new Map();
     this.signalRates = new Map();
     this.opQueue = Promise.resolve();
+    this.opQueueLength = 0;
     this.ready = state.blockConcurrencyWhile(async () => {
       this.room = await state.storage.get("room") || null;
     });
@@ -147,13 +148,20 @@ export class Room {
 
   // 部屋オブジェクト全体の読み書きが並行して競合しないよう直列化する。
   runExclusive(fn) {
+    this.opQueueLength++;
     const run = this.opQueue.then(fn, fn);
-    this.opQueue = run.then(() => {}, () => {});
+    this.opQueue = run.then(
+      () => { this.opQueueLength--; },
+      () => { this.opQueueLength--; },
+    );
     return run;
   }
 
   async fetch(request) {
     await this.ready;
+    // 未知パス等の大量送信で正規signal/eventsが直列キューの後ろに
+    // 滞留しないよう、キュー長に上限を設ける。
+    if (this.opQueueLength >= 256) return json(503, { ok: false, error: "busy" });
     return this.runExclusive(() => this.dispatch(request));
   }
 
@@ -361,6 +369,8 @@ export class Room {
     // enqueue成功を確認してから消す。接続が差し替わっていたら残りは保持する。
     while (queue.length) {
       if (this.connections.get(key)?.id !== connectionId) break;
+      if (connection.controller.desiredSize !== null
+        && connection.controller.desiredSize <= 0) break;
       try {
         connection.controller.enqueue(eventFrame(queue[0]));
       } catch {
@@ -412,7 +422,14 @@ export class Room {
   async send(room, key, message) {
     const connection = this.connections.get(key);
     if (connection) {
-      try {
+      // 読み手が滞留している接続へ無制限に積まない。desiredSizeが
+      // 大きく負なら切断し、キュー経由（上限付き）に切り替える。
+      if (connection.controller.desiredSize !== null
+        && connection.controller.desiredSize < -64) {
+        clearInterval(connection.heartbeat);
+        this.connections.delete(key);
+        try { connection.controller.close(); } catch {}
+      } else try {
         connection.controller.enqueue(eventFrame(message));
         return;
       } catch {
@@ -512,18 +529,27 @@ export class Room {
 export class RateLimiter {
   constructor(state) {
     this.state = state;
+    this.opQueue = Promise.resolve();
   }
 
+  // 読み書きが並行すると同じ rates を読んだ各リクエストが +1 して
+  // 書き戻し、最後以外が失われて制限を迂回できる。直列化する。
   async fetch(request) {
-    const now = Date.now();
     const bucket = (request.headers.get("x-limit-bucket") || "host").slice(0, 32);
     const limit = Math.min(5000, Math.max(1, Number(request.headers.get("x-limit-count")) || 10));
+    const ipKey = await digest(`${bucket}:${request.headers.get("x-client-ip") || "unknown"}`);
+    const run = this.opQueue.then(() => this.check(bucket, limit, ipKey));
+    this.opQueue = run.then(() => {}, () => {});
+    return run;
+  }
+
+  async check(bucket, limit, ipKey) {
+    const now = Date.now();
     const storageKey = `rates:${bucket}`;
     const rates = await this.state.storage.get(storageKey) || {};
     for (const [key, entry] of Object.entries(rates)) {
       if (entry.until <= now) delete rates[key];
     }
-    const ipKey = await digest(`${bucket}:${request.headers.get("x-client-ip") || "unknown"}`);
     const current = rates[ipKey];
     if (current && current.until > now && current.count >= limit) {
       await this.state.storage.put(storageKey, rates);
@@ -573,7 +599,16 @@ async function checkRateLimit(env, request, bucket, count) {
 }
 
 async function routeApi(request, url, env) {
-  if (url.pathname === "/api/info" && request.method === "GET") return json(200, { ips: [] });
+  // 既知パス×メソッド以外はDOへ渡さず即404（直列キュー滞留対策）。
+  const known = {
+    "/api/info": "GET", "/api/host": "POST", "/api/room": "GET",
+    "/api/join": "POST", "/api/events": "GET", "/api/signal": "POST",
+    "/api/close": "POST",
+  };
+  if (known[url.pathname] !== request.method) {
+    return json(404, { error: "not found" });
+  }
+  if (url.pathname === "/api/info") return json(200, { ips: [] });
   const rateRules = {
     "/api/room": ["room", 60],
     "/api/join": ["join", 30],

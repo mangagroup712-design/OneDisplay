@@ -29,7 +29,7 @@ import (
 	"time"
 )
 
-const version = "1.2.0"
+const version = "1.2.1"
 
 var ports = []int{17655, 17656, 17657, 17658, 17659}
 
@@ -64,6 +64,7 @@ type agent struct {
 	activeKeys     map[string]bool
 	activeButtons  map[int]bool
 	clients        map[*wsConn]bool
+	pendingClients int
 }
 
 var ag = &agent{
@@ -334,21 +335,24 @@ func (a *agent) handleInput(c *wsConn, viewer string, raw json.RawMessage) {
 		}
 	case "down", "up":
 		down := m.T == "down"
-		if down {
-			a.activeButtons[*m.Btn] = true
-		} else {
-			delete(a.activeButtons, *m.Btn)
-		}
 		if x, y, ok := a.mapPointLocked(*m.X, *m.Y); ok {
+			if down {
+				a.activeButtons[*m.Btn] = true
+			} else {
+				delete(a.activeButtons, *m.Btn)
+			}
 			platformMouseButtonAt(x, y, *m.Btn, down)
-		} else {
-			platformMouseButton(*m.Btn, down)
+		} else if !down {
+			// 写像失敗時のdownは現在カーソル位置で押さない。
+			// upだけは押下残留防止のため解放する。
+			delete(a.activeButtons, *m.Btn)
+			platformMouseButton(*m.Btn, false)
 		}
 	case "wheel":
 		if x, y, ok := a.mapPointLocked(*m.X, *m.Y); ok {
 			platformMoveMouse(x, y)
+			platformMouseWheel(*m.DX, *m.DY)
 		}
-		platformMouseWheel(*m.DX, *m.DY)
 	case "key":
 		scan, ok := scanCodeForCode(m.Code)
 		if !ok {
@@ -459,6 +463,7 @@ func (a *agent) handleMessage(c *wsConn, raw string) {
 			other.close()
 		}
 		c.authenticated = true
+		c.token = token
 		sendJSON(c, map[string]any{"t": "paired", "token": token})
 		a.mu.Lock()
 		status := a.statusMessage()
@@ -483,7 +488,9 @@ func (a *agent) handleMessage(c *wsConn, raw string) {
 		// gated by controlEnabled, so approval order does not matter.
 		if msg.Viewer != "" {
 			a.mu.Lock()
-			a.grantedViewers[msg.Viewer] = true
+			if len(a.grantedViewers) < 4 || a.grantedViewers[msg.Viewer] {
+				a.grantedViewers[msg.Viewer] = true
+			}
 			enabled := a.controlEnabled
 			a.mu.Unlock()
 			delete(c.seqByViewer, msg.Viewer)
@@ -541,17 +548,28 @@ func (a *agent) serveWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.mu.Lock()
-	if len(a.clients) >= 8 {
+	if len(a.clients)+a.pendingClients >= 8 {
 		a.mu.Unlock()
 		http.Error(w, "too many connections", http.StatusServiceUnavailable)
 		return
 	}
+	a.pendingClients++
 	a.mu.Unlock()
 	c, err := wsAccept(w, r)
+	a.mu.Lock()
+	a.pendingClients--
+	a.mu.Unlock()
 	if err != nil {
 		return
 	}
 	c.origin = origin
+	c.onActivity = func() {
+		deadline := 90 * time.Second
+		if !c.authenticated {
+			deadline = 30 * time.Second
+		}
+		c.conn.SetReadDeadline(time.Now().Add(deadline))
+	}
 	a.mu.Lock()
 	a.clients[c] = true
 	a.mu.Unlock()
@@ -560,16 +578,17 @@ func (a *agent) serveWS(w http.ResponseWriter, r *http.Request) {
 		wasAuthenticated := c.authenticated
 		a.mu.Lock()
 		delete(a.clients, c)
-		if wasAuthenticated {
-			// ペアリング済み接続の切断でgrant/token/targetを失効させる。
-			// 未認証接続の切断では共有状態に触れない。
+		// 自分の世代が現行の場合のみ失効させる。再ペアリング直後に
+		// 旧接続の切断処理が新しいtoken/grantを消さないようにする。
+		isCurrent := wasAuthenticated && c.token != "" && a.pairedToken == c.token
+		if isCurrent {
 			a.grantedViewers = map[string]bool{}
 			a.pairedToken = ""
 			a.pairedOrigin = ""
 			a.targetDisplay = nil
 		}
 		a.mu.Unlock()
-		if wasAuthenticated {
+		if isCurrent {
 			a.releaseInputs()
 		}
 		c.close()

@@ -126,7 +126,7 @@ test("Chromium connects, negotiates three DataChannels, and enforces host approv
   assert.deepEqual(labels, ["ctrl", "input-reliable", "input-fast"]);
   await viewer.getByText("共有側に操作用エージェントがありません。操作入力は送信されません。").waitFor();
   await viewer.setViewportSize({ width: 390, height: 844 });
-  await viewer.waitForFunction(() => getComputedStyle(document.querySelector(".zoom-controls")).display !== "none");
+  await viewer.waitForFunction(() => getComputedStyle(document.querySelector("#zoom-in")).display !== "none");
   assert.equal(await viewer.evaluate(() => document.querySelector(".page").classList.contains("fullscreen-active")), false);
   await viewer.evaluate(() => {
     const viewport = document.querySelector(".screen-viewport");
@@ -150,18 +150,19 @@ test("Chromium connects, negotiates three DataChannels, and enforces host approv
   await host.locator("#viewer-count").waitFor({ state: "visible" });
 
   await viewer.locator("#control-request-btn").click();
-  await viewer.getByText(/disabled/).waitFor();
+  await viewer.getByText(/リモート操作を許可する/).waitFor();
 
   await host.locator("#control-switch").check();
   await viewer.locator("#control-request-btn").click();
   await host.locator("#control-dialog").waitFor({ state: "visible" });
   await host.locator("#control-deny").click();
-  await viewer.getByText(/user-denied/).waitFor();
-
+  await viewer.getByText(/操作要求は拒否されました/).waitFor();
+  // 拒否後10秒クールダウンがあるため、明けてから再要求する。
+  await viewer.waitForTimeout(10_500);
   await viewer.locator("#control-request-btn").click();
   await host.locator("#control-dialog").waitFor({ state: "visible" });
   await host.locator("#control-approve").click();
-  await viewer.getByText("共有側が操作を許可しました。").waitFor();
+  await viewer.getByText(/共有側が承認しました/).waitFor();
   await viewer.getByText("共有側に操作用エージェントがありません。操作入力は送信されません。").waitFor();
   await viewer.setViewportSize({ width: 390, height: 844 });
   await viewer.locator("#fs-btn").click();
@@ -201,7 +202,7 @@ test("Chromium connects, negotiates three DataChannels, and enforces host approv
 
   await host.locator("#control-switch").uncheck();
   await viewer.locator("#control-request-btn").click();
-  await viewer.getByText(/disabled/).waitFor();
+  await viewer.getByText(/リモート操作を許可する/).waitFor();
 
   await host.evaluate(() => { window.__displaySurface = "window"; });
   await host.locator("#control-switch").check();
@@ -254,7 +255,7 @@ test("PIN-less rooms cannot turn on remote control", async (t) => {
 
   assert.equal(await host.locator("#control-switch").isDisabled(), true);
   await viewer.locator("#control-request-btn").click();
-  await viewer.getByText(/no-pin/).waitFor();
+  await viewer.getByText(/PINを設定していない/).waitFor();
   assert.equal(await host.locator("#control-dialog").evaluate((dialog) => dialog.open), false);
   await host.locator("#stop-btn").click();
 });

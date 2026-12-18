@@ -101,7 +101,9 @@ function hostAllowed(request) {
 }
 
 function send(ws, message) {
-  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+  if (ws.readyState !== WebSocket.OPEN) return;
+  if (ws.bufferedAmount > 64 * 1024) { ws.close(); return; }
+  ws.send(JSON.stringify(message));
 }
 
 function releaseInputs() {
@@ -197,8 +199,10 @@ function startServer() {
         pairLockStep = 0;
         authenticated = true;
         ws.isPaired = true;
+        ws.pairedTokenValue = null; // 下で新しいtokenを入れる
         pairedOrigin = origin;
         pairedToken = crypto.randomBytes(32).toString("hex");
+        ws.pairedTokenValue = pairedToken;
         tokenExpiresAt = now + 12 * 60 * 60 * 1000;
         grantedViewers.clear();
         targetDisplay = null;
@@ -225,7 +229,8 @@ function startServer() {
       if (message.t === "grant") {
         // トレイ許可がOFFでも承認自体は記録する。入力は controlEnabled が
         // ONになるまで実行されないので、承認とトレイ許可の順序に依存しない。
-        if (typeof message.viewer === "string") {
+        if (typeof message.viewer === "string"
+          && (grantedViewers.size < 4 || grantedViewers.has(message.viewer))) {
           grantedViewers.set(message.viewer, true);
           // 閲覧ページ再読み込みで seq が 0 に戻っても移動が捨てられないよう初期化する
           seqByViewer.delete(message.viewer);
@@ -251,15 +256,22 @@ function startServer() {
           if (point) windows?.moveMouse(point);
         } else if (message.m.t === "down" || message.m.t === "up") {
           if (!Number.isInteger(message.m.btn)) return;
-          if (message.m.t === "down") activeButtons.add(message.m.btn);
-          else activeButtons.delete(message.m.btn);
           const point = mapNormalizedPoint(message.m, desktop, monitor);
-          if (point && windows?.mouseButtonAt) windows.mouseButtonAt(point, message.m.btn, message.m.t === "down");
-          else windows?.mouseButton(message.m.btn, message.m.t === "down");
+          if (point && windows?.mouseButtonAt) {
+            if (message.m.t === "down") activeButtons.add(message.m.btn);
+            else activeButtons.delete(message.m.btn);
+            windows.mouseButtonAt(point, message.m.btn, message.m.t === "down");
+          } else if (message.m.t === "up") {
+            // 写像失敗時のdownは現在カーソル位置で押さない。upだけ解放する。
+            activeButtons.delete(message.m.btn);
+            windows?.mouseButton(message.m.btn, false);
+          }
         } else if (message.m.t === "wheel") {
           const point = mapNormalizedPoint(message.m, desktop, monitor);
-          if (point) windows?.moveMouse(point);
-          windows?.mouseWheel(message.m.dx, message.m.dy);
+          if (point) {
+            windows?.moveMouse(point);
+            windows?.mouseWheel(message.m.dx, message.m.dy);
+          }
         } else if (message.m.t === "key") {
           const scan = scanCodeForCode(message.m.code);
           if (!scan) return;
@@ -294,10 +306,20 @@ function startServer() {
       }
     });
     const unauthTimer = setTimeout(() => { if (!authenticated) ws.close(); }, 30_000);
+    // 認証後も無通信接続を残さない。ping/pongで生存確認する。
+    let alive = true;
+    ws.on("pong", () => { alive = true; });
+    const heartbeat = setInterval(() => {
+      if (!alive) { ws.terminate(); return; }
+      alive = false;
+      try { ws.ping(); } catch {}
+    }, 30_000);
     ws.on("close", () => {
       clearTimeout(unauthTimer);
-      // 未認証接続の切断では共有状態に触れない。
-      if (authenticated) {
+      clearInterval(heartbeat);
+      // 自分の世代が現行の場合のみ失効させる（再ペアリング直後の
+      // 旧接続切断が新しいtoken/grantを消さない）。
+      if (authenticated && ws.pairedTokenValue && pairedToken === ws.pairedTokenValue) {
         releaseAll();
         pairedToken = "";
         pairedOrigin = "";

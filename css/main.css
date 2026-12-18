@@ -216,7 +216,6 @@ button:disabled { opacity: .45; cursor: not-allowed; }
   }
   .page.viewer-active.fullscreen-active .camera-overlay,
   .page.viewer-active.fullscreen-active #agent-status,
-  .page.viewer-active.fullscreen-active #control-status,
   .page.viewer-active.fullscreen-active #unmute-btn,
   .page.viewer-active.fullscreen-active #fs-btn,
   .page.viewer-active.fullscreen-active #cursor-btn { display: none !important; }
@@ -370,8 +369,19 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 #viewer-panel:fullscreen .screen-stage { min-height: 0; }
 #viewer-panel:fullscreen .screen-viewport { height: 100%; aspect-ratio: auto; }
 #viewer-panel:fullscreen .touchpad { min-height: 0; height: 100%; }
-#viewer-panel:fullscreen #agent-status,
-#viewer-panel:fullscreen #control-status { display: none; }
+#viewer-panel:fullscreen #agent-status { display: none; }
+#viewer-panel:fullscreen #control-status {
+  position: absolute; left: .75rem; right: .75rem; bottom: .75rem;
+  z-index: 5; padding: .4rem .6rem; border-radius: .5rem;
+  background: rgb(0 0 0 / .55); color: #fff; font-size: .85rem;
+}
+#viewer-panel:fullscreen #control-status:empty { display: none; }
+.page.viewer-active.fullscreen-active #control-status {
+  position: absolute; left: .75rem; right: .75rem; bottom: .75rem;
+  z-index: 5; padding: .4rem .6rem; border-radius: .5rem;
+  background: rgb(0 0 0 / .55); color: #fff; font-size: .85rem;
+}
+.page.viewer-active.fullscreen-active #control-status:empty { display: none; }
 @media (hover: hover) and (pointer: fine) {
   #viewer-panel:fullscreen { grid-template-rows: auto minmax(0, 1fr) auto; }
 }

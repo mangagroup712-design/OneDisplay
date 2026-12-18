@@ -1,4 +1,4 @@
-const VERSION = "v33";
+const VERSION = "v34";
 const CACHE = `onedisplay-${VERSION}`;
 const SHELL = [
   "/", "/client.html", "/join.html", "/faq.html", "/404.html",
@@ -20,8 +20,15 @@ const clean = async (res) =>
 self.addEventListener("install", (event) => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE);
-    // 1つ失敗してもinstallを落とさない
-    await Promise.allSettled(SHELL.map(async (path) => {
+    // 必須シェル（HTML/JS/CSS）が欠けたらinstallを失敗させ、
+    // 壊れたキャッシュで起動しない。任意素材は失敗を許す。
+    const critical = SHELL.filter((path) => /\.(?:html|js|css)$/.test(path) || path === "/");
+    await Promise.all(critical.map(async (path) => {
+      const res = await fetch(path, { cache: "reload" });
+      if (!res.ok) throw new Error(`shell fetch failed: ${path}`);
+      await cache.put(path, await clean(res));
+    }));
+    await Promise.allSettled(SHELL.filter((path) => !critical.includes(path)).map(async (path) => {
       const res = await fetch(path, { cache: "reload" });
       if (res.ok) await cache.put(path, await clean(res));
     }));
@@ -44,11 +51,14 @@ async function networkFirst(request) {
     if (res.ok) await cache.put(request, (await clean(res)).clone());
     return res;
   } catch {
-    return (
-      (await cache.match(request, { ignoreSearch: true })) ||
-      (await cache.match("/")) ||
-      Response.error()
-    );
+    const hit = await cache.match(request, { ignoreSearch: true });
+    if (hit) return hit;
+    // 未知パスの遷移をトップで誤魔化さず404を返す。
+    if (request.mode === "navigate") {
+      const notFound = await cache.match("/404.html");
+      if (notFound) return new Response(await notFound.blob(), { status: 404, headers: notFound.headers });
+    }
+    return (await cache.match("/")) || Response.error();
   }
 }
 

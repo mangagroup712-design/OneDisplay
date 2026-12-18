@@ -30,7 +30,9 @@ type wsConn struct {
 	pings  []int64
 
 	authenticated bool
+	token         string
 	origin        string
+	onActivity    func()
 	rateMove      []int64
 	rateInput     []int64
 	seqByViewer   map[string]int64
@@ -84,8 +86,16 @@ func (c *wsConn) readMessage(maxPayload int) (string, error) {
 			if len(c.pings) > 60 {
 				return "", errors.New("ping flood")
 			}
+			if c.onActivity != nil {
+				c.onActivity()
+			}
 			c.writeFrame(0xA, payload)
 		case 0xA: // pong
+			// pongで読み取り期限を延ばす（認証済み接続が90秒で
+			// 切れてtoken/grantが消える問題の修正）。
+			if c.onActivity != nil {
+				c.onActivity()
+			}
 			continue
 		case 0x1, 0x2, 0x0: // text, binary, continuation
 			assembled = append(assembled, payload...)

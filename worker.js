@@ -9,6 +9,27 @@ const securityHeaders = {
 const encoder = new TextEncoder();
 const roomPattern = /^\d{6}$/;
 const bodyLimit = 200_000;
+// Room直列キューの上限。未認証パス（host/room/join）は低い上限にし、
+// 認証系（events/signal/close）が使える予約枠を残す。
+const maxOpQueue = 256;
+const maxUnauthOpQueue = 64;
+// PBKDF2は直列キューの外で並行実行するため、同時実行数にも上限を設ける。
+const maxPinWork = 8;
+// SSEの内部バッファ上限（チャンク数）。接続直後にキュー済みを流せる程度に
+// 大きく、滞留しても無制限には積まない程度に小さくする。
+const sseHighWaterMark = 16;
+// RateLimiter（バケット別DO）の直列キュー上限。超過は429でfail-closed。
+const maxRateQueue = 256;
+
+function busy() {
+  return json(503, { ok: false, error: "busy" });
+}
+
+function errorJson(error) {
+  const status = Number.isInteger(error.status) ? error.status : 500;
+  if (status >= 500) console.error("Durable Object request failed:", error);
+  return json(status, { ok: false, error: status >= 500 ? "internal server error" : error.message });
+}
 
 function json(status, data, headers = {}) {
   return new Response(JSON.stringify(data), {
@@ -141,6 +162,9 @@ export class Room {
     this.signalRates = new Map();
     this.opQueue = Promise.resolve();
     this.opQueueLength = 0;
+    this.unauthQueueLength = 0;
+    this.pinWorkInFlight = 0;
+    this.flushPending = new Map();
     this.ready = state.blockConcurrencyWhile(async () => {
       this.room = await state.storage.get("room") || null;
     });
@@ -157,43 +181,93 @@ export class Room {
     return run;
   }
 
-  async fetch(request) {
-    await this.ready;
-    // 未知パス等の大量送信で正規signal/eventsが直列キューの後ろに
-    // 滞留しないよう、キュー長に上限を設ける。
-    if (this.opQueueLength >= 256) return json(503, { ok: false, error: "busy" });
-    return this.runExclusive(() => this.dispatch(request));
+  // キュー上限付きで直列キューへ入れる。上限超過はnull（呼び出し側で503）。
+  // 未認証パスは低い上限で止め、認証系の予約枠を残す。内部処理
+  // （flush/disconnect/alarm）はrunExclusive直接で上限を迂回するが、
+  // flushはscheduleFlushで合流させて滞留を防ぐ。
+  enqueueOp(fn, { unauth = false } = {}) {
+    if (this.opQueueLength >= maxOpQueue) return null;
+    if (unauth && this.unauthQueueLength >= maxUnauthOpQueue) return null;
+    if (unauth) this.unauthQueueLength++;
+    return this.runExclusive(async () => {
+      try {
+        return await fn();
+      } finally {
+        if (unauth) this.unauthQueueLength--;
+      }
+    });
   }
 
-  async dispatch(request) {
-    const url = new URL(request.url);
-    try {
-      if (url.pathname === "/api/host" && request.method === "POST") {
-        return await this.createRoom(request);
+  // 同じ接続へのflush要求を合流させる（pull連打でキューを埋めない）。
+  scheduleFlush(key, connectionId) {
+    if (this.flushPending.get(key) === connectionId) return;
+    this.flushPending.set(key, connectionId);
+    void this.runExclusive(async () => {
+      try {
+        await this.flushQueued(key, connectionId);
+      } finally {
+        if (this.flushPending.get(key) === connectionId) this.flushPending.delete(key);
       }
+    }).catch((error) => {
+      console.error("Could not flush queued signaling messages:", error);
+    });
+  }
+
+  async guard(fn) {
+    try {
+      return await fn();
+    } catch (error) {
+      return errorJson(error);
+    }
+  }
+
+  async fetch(request) {
+    await this.ready;
+    const url = new URL(request.url);
+    const known = {
+      "/api/host": "POST", "/api/room": "GET", "/api/join": "POST",
+      "/api/events": "GET", "/api/signal": "POST", "/api/close": "POST",
+    };
+    // 未知パスはキューに入れず即404。
+    if (known[url.pathname] !== request.method) {
+      return json(404, { ok: false, error: "not found" });
+    }
+    try {
+      // host/joinはPBKDF2をキュー外で行う専用フローへ。
+      if (url.pathname === "/api/host") return await this.hostFlow(request);
+      if (url.pathname === "/api/join") return await this.joinFlow(request);
+      let body = null;
+      if (request.method === "POST") {
+        // 本文の読み取り・解析はキュー外。満杯なら読む前に503。
+        if (this.opQueueLength >= maxOpQueue) return busy();
+        body = await readJson(request);
+      }
+      const unauth = url.pathname === "/api/room";
+      const admitted = this.enqueueOp(() => this.dispatch(request, url, body), { unauth });
+      return admitted ?? busy();
+    } catch (error) {
+      return errorJson(error);
+    }
+  }
+
+  async dispatch(request, url, body) {
+    return this.guard(async () => {
       if (url.pathname === "/api/room" && request.method === "GET") {
         const code = url.searchParams.get("room") || "";
         const room = roomPattern.test(code) ? await this.getRoom() : null;
         return json(200, room ? { exists: true, pinRequired: Boolean(room.pinHash) } : { exists: false });
       }
-      if (url.pathname === "/api/join" && request.method === "POST") {
-        return await this.join(request);
-      }
       if (url.pathname === "/api/events" && request.method === "GET") {
         return await this.events(request, url);
       }
       if (url.pathname === "/api/signal" && request.method === "POST") {
-        return await this.signal(request);
+        return await this.signal(request, body);
       }
       if (url.pathname === "/api/close" && request.method === "POST") {
-        return await this.close(request);
+        return await this.close(request, body);
       }
       return json(404, { ok: false, error: "not found" });
-    } catch (error) {
-      const status = Number.isInteger(error.status) ? error.status : 500;
-      if (status >= 500) console.error("Durable Object request failed:", error);
-      return json(status, { ok: false, error: status >= 500 ? "internal server error" : error.message });
-    }
+    });
   }
 
   async getRoom() {
@@ -206,23 +280,50 @@ export class Room {
     await this.state.storage.put("room", room);
   }
 
-  async createRoom(request) {
+  // PINのPBKDF2は直列キューの外で計算し、部屋の作成（結果反映）だけを
+  // 直列化する。既存部屋がある場合はPBKDF2自体を省略する。
+  async hostFlow(request) {
     const body = await readJson(request);
     const code = typeof body.room === "string" ? body.room : "";
     const pin = typeof body.pin === "string" ? body.pin : body.pin == null ? "" : null;
     if (pin === null) return json(400, { error: "PINは6〜8桁の数字にしてください" });
     if (!roomPattern.test(code)) return json(400, { error: "invalid room" });
     if (pin && !/^\d{6,8}$/.test(pin)) return json(400, { error: "PINは6〜8桁の数字にしてください" });
+    if (this.opQueueLength >= maxOpQueue || this.unauthQueueLength >= maxUnauthOpQueue) {
+      return busy();
+    }
+    if (await this.state.storage.get("room")) {
+      return json(409, { error: "room already exists" });
+    }
+    let pinSalt = "";
+    let pinHash = "";
+    if (pin) {
+      if (this.pinWorkInFlight >= maxPinWork) return busy();
+      this.pinWorkInFlight++;
+      try {
+        pinSalt = randomHex(16);
+        pinHash = await pinDigest(pinSalt, pin);
+      } finally {
+        this.pinWorkInFlight--;
+      }
+    }
+    const admitted = this.enqueueOp(
+      () => this.guard(() => this.createRoom({ code, pinSalt, pinHash })),
+      { unauth: true },
+    );
+    return admitted ?? busy();
+  }
+
+  async createRoom({ code, pinSalt, pinHash }) {
     if (await this.getRoom()) return json(409, { error: "room already exists" });
 
     const token = randomHex(16);
-    const pinSalt = pin ? randomHex(16) : "";
     const now = Date.now();
     const room = {
       code,
       hostTokenHash: await digest(token),
       pinSalt,
-      pinHash: pin ? await pinDigest(pinSalt, pin) : "",
+      pinHash,
       hostQueue: [],
       hostExpiresAt: now + 30_000,
       expiresAt: now + 24 * 60 * 60 * 1000,
@@ -235,26 +336,73 @@ export class Room {
     return json(200, { room: code, token });
   }
 
-  async join(request) {
+  pinLocked(room, ipKey, now) {
+    const failure = room.pinFailures?.[ipKey];
+    const total = room.pinFailureTotal;
+    return Boolean(
+      (failure && failure.until > now && failure.count >= 5)
+      || (total && total.until > now && total.count >= 30),
+    );
+  }
+
+  // PIN照合（PBKDF2）は直列キューの外で行い、失敗カウンタ・視聴枠への
+  // 反映だけを直列化する。照合中に部屋が消滅・再作成された場合は、
+  // 反映時に部屋の同一性（hostTokenHash/pinSalt/pinHash）を確認して弾く。
+  // ロックアウトは照合前（無駄なPBKDF2回避）と反映時（並行失敗の取りこぼし
+  // 防止）の両方で確認する。
+  async joinFlow(request) {
     const body = await readJson(request);
+    if (this.opQueueLength >= maxOpQueue || this.unauthQueueLength >= maxUnauthOpQueue) {
+      return busy();
+    }
+    const snapshot = await this.state.storage.get("room") || null;
+    if (!snapshot) return json(404, { error: "部屋が見つかりません" });
+    const ip = request.headers.get("x-client-ip") || "unknown";
+    const ipKey = await digest(`${snapshot.code || ""}:${ip}`);
+    if (this.pinLocked(snapshot, ipKey, Date.now())) {
+      return json(429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" });
+    }
+    let pinOk = true;
+    if (snapshot.pinHash) {
+      if (this.pinWorkInFlight >= maxPinWork) return busy();
+      this.pinWorkInFlight++;
+      try {
+        const pin = typeof body.pin === "string" ? body.pin : "";
+        pinOk = secretEqual(snapshot.pinHash, await pinDigest(snapshot.pinSalt, pin));
+      } finally {
+        this.pinWorkInFlight--;
+      }
+    }
+    const identity = {
+      hostTokenHash: snapshot.hostTokenHash,
+      pinSalt: snapshot.pinSalt,
+      pinHash: snapshot.pinHash,
+    };
+    const admitted = this.enqueueOp(
+      () => this.guard(() => this.join({ ipKey, pinOk, identity })),
+      { unauth: true },
+    );
+    return admitted ?? busy();
+  }
+
+  async join({ ipKey, pinOk, identity }) {
     const room = await this.getRoom();
     if (!room) return json(404, { error: "部屋が見つかりません" });
-
-    const ip = request.headers.get("x-client-ip") || "unknown";
-    const ipKey = await digest(`${room.code || ""}:${ip}`);
+    if (room.hostTokenHash !== identity.hostTokenHash
+      || room.pinSalt !== identity.pinSalt
+      || room.pinHash !== identity.pinHash) {
+      return json(409, { error: "部屋の状態が変わりました。もう一度お試しください" });
+    }
     const now = Date.now();
     room.pinFailures ??= {};
     room.pinFailureTotal ??= { count: 0, until: 0 };
     for (const [key, failure] of Object.entries(room.pinFailures)) {
       if (failure.until <= now) delete room.pinFailures[key];
     }
-    const failure = room.pinFailures[ipKey];
-    if ((failure && failure.until > now && failure.count >= 5)
-      || (room.pinFailureTotal.until > now && room.pinFailureTotal.count >= 30)) {
+    if (this.pinLocked(room, ipKey, now)) {
       return json(429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" });
     }
-    const pin = typeof body.pin === "string" ? body.pin : "";
-    if (room.pinHash && !secretEqual(room.pinHash, await pinDigest(room.pinSalt, pin))) {
+    if (!pinOk) {
       const current = room.pinFailures[ipKey];
       if (!current || current.until <= now) room.pinFailures[ipKey] = { count: 1, until: now + 60_000 };
       else current.count++;
@@ -317,35 +465,62 @@ export class Room {
         const connection = { id: connectionId, controller, heartbeat: null, finish: finishStream };
         this.connections.set(key, connection);
         controller.enqueue(encoder.encode("retry: 1000\n\n"));
-        void this.runExclusive(() => this.flushQueued(key, connectionId)).catch((error) => {
-          console.error("Could not flush queued signaling messages:", error);
-        });
+        this.scheduleFlush(key, connectionId);
         connection.heartbeat = setInterval(() => {
-          if (this.connections.get(key)?.id === connectionId) {
-            try { controller.enqueue(encoder.encode(": ka\n\n")); } catch {}
+          if (this.connections.get(key)?.id !== connectionId) return;
+          const desiredSize = controller.desiredSize;
+          if (desiredSize === null) {
+            // ストリームが閉じているのに接続が残っている場合は後始末する。
+            void this.runExclusive(
+              () => this.disconnect(key, connectionId, { mode: "error" }),
+            ).catch(() => {});
+            return;
+          }
+          // 背圧中はheartbeatを積まない（キュー済みsignalを追い越さない）。
+          if (desiredSize <= 0) return;
+          try {
+            controller.enqueue(encoder.encode(": ka\n\n"));
+          } catch {
+            void this.runExclusive(
+              () => this.disconnect(key, connectionId, { mode: "error" }),
+            ).catch(() => {});
           }
         }, 15_000);
-        return streamFinished;
+        // startから未解決Promiseを返してはいけない。解決するまでpullが
+        // 呼ばれず、キュー済みメッセージが接続直後に流れなくなる。
       },
       pull: () => {
-        void this.runExclusive(() => this.flushQueued(key, connectionId)).catch(() => {});
+        this.scheduleFlush(key, connectionId);
       },
       cancel: () => {
         finishStream();
-        void this.runExclusive(() => this.disconnect(key, connectionId)).catch((error) => {
+        void this.runExclusive(
+          () => this.disconnect(key, connectionId, { mode: "none" }),
+        ).catch((error) => {
           console.error("Could not record a disconnected signaling peer:", error);
         });
       },
-    });
+    }, { highWaterMark: sseHighWaterMark });
     return new Response(stream, { status: 200, headers: sseHeaders() });
   }
 
-  async disconnect(key, connectionId) {
-    if (this.connections.get(key)?.id !== connectionId) return;
+  // 切断の後始末を共通化する: heartbeat停止・finish・ストリーム終了・
+  // 切断期限の設定・alarm再設定までを必ず行う（視聴枠や部屋が
+  // ゾンビ化しないように）。mode: "close"通常終了 / "error"滞留チャンクを
+  // 破棄して切断 / "none"cancel済みでストリーム操作不要。
+  // roomを渡された場合はそのオブジェクトへ期限を反映して保存する
+  // （呼び出し側が保持中の部屋を古い保存内容で上書きしないため）。
+  async disconnect(key, connectionId, { room: providedRoom = null, mode = "close" } = {}) {
     const connection = this.connections.get(key);
+    if (connection?.id !== connectionId) return;
     clearInterval(connection.heartbeat);
     this.connections.delete(key);
-    const room = await this.getRoom();
+    connection.finish();
+    try {
+      if (mode === "error") connection.controller.error(new Error("signaling stream closed"));
+      else if (mode === "close") connection.controller.close();
+    } catch {}
+    const room = providedRoom ?? await this.getRoom();
     if (!room) return;
     const now = Date.now();
     if (key === "host") room.hostExpiresAt = now + 15_000;
@@ -367,18 +542,28 @@ export class Room {
     const connection = this.connections.get(key);
     if (connection?.id !== connectionId) return;
     // enqueue成功を確認してから消す。接続が差し替わっていたら残りは保持する。
+    let shifted = 0;
     while (queue.length) {
       if (this.connections.get(key)?.id !== connectionId) break;
-      if (connection.controller.desiredSize !== null
-        && connection.controller.desiredSize <= 0) break;
+      const desiredSize = connection.controller.desiredSize;
+      if (desiredSize === null) {
+        // 閉じたストリームへの接続が残っていたら後始末する
+        // （disconnect内の保存でshift済み分も永続化される）。
+        await this.disconnect(key, connectionId, { room, mode: "error" });
+        return;
+      }
+      if (desiredSize <= 0) break;
       try {
         connection.controller.enqueue(eventFrame(queue[0]));
       } catch {
-        break;
+        await this.disconnect(key, connectionId, { room, mode: "error" });
+        return;
       }
       queue.shift();
+      shifted++;
     }
-    await this.saveRoom(room);
+    // 1件も送れていない場合は保存しない。
+    if (shifted > 0) await this.saveRoom(room);
   }
 
   async scheduleAlarm(room) {
@@ -420,37 +605,42 @@ export class Room {
   }
 
   async send(room, key, message) {
-    const connection = this.connections.get(key);
-    if (connection) {
-      // 読み手が滞留している接続へ無制限に積まない。desiredSizeが
-      // 大きく負なら切断し、キュー経由（上限付き）に切り替える。
-      if (connection.controller.desiredSize !== null
-        && connection.controller.desiredSize < -64) {
-        clearInterval(connection.heartbeat);
-        this.connections.delete(key);
-        try { connection.controller.close(); } catch {}
-      } else try {
-        connection.controller.enqueue(eventFrame(message));
-        return;
-      } catch {
-        clearInterval(connection.heartbeat);
-        this.connections.delete(key);
-      }
-    }
     const queue = key === "host"
       ? room.hostQueue
       : room.viewers.find((entry) => entry.id === key)?.queue;
     if (!queue) throw apiError(404, "宛先が見つかりません");
+    const connection = this.connections.get(key);
+    if (connection) {
+      const desiredSize = connection.controller.desiredSize;
+      if (desiredSize === null || desiredSize < -64) {
+        // 読み手が滞留している接続へ無制限に積まない。滞留チャンクを
+        // 破棄して切断し（期限・alarm含め後始末）、キュー経由に切り替える。
+        await this.disconnect(key, connection.id, { room, mode: "error" });
+      } else if (queue.length === 0 && desiredSize > 0) {
+        try {
+          connection.controller.enqueue(eventFrame(message));
+          return;
+        } catch {
+          await this.disconnect(key, connection.id, { room, mode: "error" });
+        }
+      }
+      // キューに残件がある間、または背圧中（desiredSize<=0）は直接
+      // enqueueせずキュー経由にする（古いメッセージを追い越さない）。
+    }
     const bytes = queue.reduce((sum, item) => sum + JSON.stringify(item).length, 0);
     if (queue.length >= 128 || bytes > 512_000) {
       throw apiError(429, "too many queued messages");
     }
     queue.push(message);
     await this.saveRoom(room);
+    // 接続が生きていて受け付け可能ならflushを促す。背圧中はpullが促す。
+    const current = this.connections.get(key);
+    if (current && current.controller.desiredSize > 0) {
+      this.scheduleFlush(key, current.id);
+    }
   }
 
-  async signal(request) {
-    const body = await readJson(request);
+  async signal(request, body) {
     const room = await this.getRoom();
     if (!room) return json(404, { error: "no room" });
     const isHost = body.id === "host";
@@ -482,8 +672,7 @@ export class Room {
     return json(200, { ok: true });
   }
 
-  async close(request) {
-    const body = await readJson(request);
+  async close(request, body) {
     const room = await this.getRoom();
     if (!room) return json(200, { ok: true });
     const provided = typeof body.token === "string" ? body.token : "";
@@ -497,10 +686,7 @@ export class Room {
         try { await this.send(room, "host", { type: "leave", id: body.id }); } catch {}
         const connection = this.connections.get(body.id);
         if (connection) {
-          clearInterval(connection.heartbeat);
-          connection.finish();
-          this.connections.delete(body.id);
-          try { connection.controller.close(); } catch {}
+          await this.disconnect(body.id, connection.id, { room });
         }
         await this.scheduleAlarm(room);
       }
@@ -530,16 +716,27 @@ export class RateLimiter {
   constructor(state) {
     this.state = state;
     this.opQueue = Promise.resolve();
+    this.opQueueLength = 0;
   }
 
   // 読み書きが並行すると同じ rates を読んだ各リクエストが +1 して
   // 書き戻し、最後以外が失われて制限を迂回できる。直列化する。
+  // バケットごとにDOを分け（checkRateLimit参照）、キューにも上限を
+  // 設けて超過は429でfail-closedにする（signal大量送信がhost/join判定を
+  // 後ろに並ばせない）。
   async fetch(request) {
     const bucket = (request.headers.get("x-limit-bucket") || "host").slice(0, 32);
     const limit = Math.min(5000, Math.max(1, Number(request.headers.get("x-limit-count")) || 10));
     const ipKey = await digest(`${bucket}:${request.headers.get("x-client-ip") || "unknown"}`);
+    if (this.opQueueLength >= maxRateQueue) {
+      return json(429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" });
+    }
+    this.opQueueLength++;
     const run = this.opQueue.then(() => this.check(bucket, limit, ipKey));
-    this.opQueue = run.then(() => {}, () => {});
+    this.opQueue = run.then(
+      () => { this.opQueueLength--; },
+      () => { this.opQueueLength--; },
+    );
     return run;
   }
 
@@ -547,16 +744,22 @@ export class RateLimiter {
     const now = Date.now();
     const storageKey = `rates:${bucket}`;
     const rates = await this.state.storage.get(storageKey) || {};
+    let dirty = false;
     for (const [key, entry] of Object.entries(rates)) {
-      if (entry.until <= now) delete rates[key];
+      if (entry.until <= now) {
+        delete rates[key];
+        dirty = true;
+      }
     }
     const current = rates[ipKey];
     if (current && current.until > now && current.count >= limit) {
-      await this.state.storage.put(storageKey, rates);
+      // 無変更（期限切れ削除なし）ならputしない。
+      if (dirty) await this.state.storage.put(storageKey, rates);
       return json(429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" });
     }
     if (!current && Object.keys(rates).length >= 2048) {
       // 有効な記録を押し流して制限を回避させない。
+      if (dirty) await this.state.storage.put(storageKey, rates);
       return json(429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" });
     }
     if (!current || current.until <= now) rates[ipKey] = { count: 1, until: now + 60_000 };
@@ -587,7 +790,9 @@ export default {
 };
 
 async function checkRateLimit(env, request, bucket, count) {
-  const limiter = env.LIMITERS.get(env.LIMITERS.idFromName("rate-limits"));
+  // バケットごとにDOを分割し、signalの滞留がhost/join等の判定を塞がない
+  // ようにする。旧単一DOの記録は60秒ウィンドウのため移行不要で失効する。
+  const limiter = env.LIMITERS.get(env.LIMITERS.idFromName(`rate-limits:${bucket}`));
   return limiter.fetch("https://rate-limit.internal/check", {
     method: "POST",
     headers: {

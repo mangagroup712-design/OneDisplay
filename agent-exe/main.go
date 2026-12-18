@@ -29,7 +29,7 @@ import (
 	"time"
 )
 
-const version = "1.2.1"
+const version = "1.3.0"
 
 var ports = []int{17655, 17656, 17657, 17658, 17659}
 
@@ -43,6 +43,16 @@ type display struct {
 	DPI     int    `json:"dpi"`
 	Virtual bool   `json:"virtual"`
 	Primary bool   `json:"primary"`
+}
+
+// grantScopes は閲覧者ごとの入力権限（H4分離）。
+// mouse: 移動/ボタン/ホイール、keyboard: キー/テキスト、
+// system: OSキー（Meta/ContextMenu）とAlt+Tab等のシステムショートカット。
+type grantScopes struct {
+	mouse    bool
+	keyboard bool
+	system   bool
+	expires  time.Time
 }
 
 type agent struct {
@@ -60,7 +70,7 @@ type agent struct {
 	pairedOrigin   string
 	tokenExpires   time.Time
 	targetDisplay  *display
-	grantedViewers map[string]bool
+	grantedViewers map[string]grantScopes
 	activeKeys     map[string]bool
 	activeButtons  map[int]bool
 	clients        map[*wsConn]bool
@@ -68,7 +78,7 @@ type agent struct {
 }
 
 var ag = &agent{
-	grantedViewers: map[string]bool{},
+	grantedViewers: map[string]grantScopes{},
 	activeKeys:     map[string]bool{},
 	activeButtons:  map[int]bool{},
 	clients:        map[*wsConn]bool{},
@@ -162,7 +172,7 @@ func (a *agent) setControl(enabled bool) {
 	} else {
 		a.controlExpires = time.Time{}
 		// 同意OFFで既存grantも失効させる（後からONで復活させない）。
-		a.grantedViewers = map[string]bool{}
+		a.grantedViewers = map[string]grantScopes{}
 	}
 	a.mu.Unlock()
 	if was && !enabled {
@@ -178,7 +188,7 @@ func (a *agent) setControl(enabled bool) {
 func (a *agent) panicStop() {
 	a.releaseInputs()
 	a.mu.Lock()
-	a.grantedViewers = map[string]bool{}
+	a.grantedViewers = map[string]grantScopes{}
 	a.mu.Unlock()
 	a.setControl(false)
 	a.mu.Lock()
@@ -195,6 +205,13 @@ func (a *agent) panicStop() {
 
 func (a *agent) releaseInputs() {
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.releaseInputsLocked()
+}
+
+// releaseInputsLocked は a.mu 保持下で押下中キー/ボタンを解放する。
+// 世代切替（再ペアリング）と同一区間で行い、新世代の押下を巻き込まない。
+func (a *agent) releaseInputsLocked() {
 	keys := make([]string, 0, len(a.activeKeys))
 	for key := range a.activeKeys {
 		keys = append(keys, key)
@@ -205,7 +222,6 @@ func (a *agent) releaseInputs() {
 	}
 	a.activeKeys = map[string]bool{}
 	a.activeButtons = map[int]bool{}
-	a.mu.Unlock()
 	for _, key := range keys {
 		if scan, ok := scanCodeForCode(key); ok {
 			platformSendKey(scan, false)
@@ -304,12 +320,53 @@ func (a *agent) mapPointLocked(x, y float64) (int, int, bool) {
 	return x65535, y65535, true
 }
 
+// parseScopes は grant の scopes 配列を検証する。未指定（旧ページ）は
+// 互換のため mouse+keyboard とし、system は明示許可時のみ有効化する。
+func parseScopes(list []string) grantScopes {
+	if len(list) == 0 {
+		return grantScopes{mouse: true, keyboard: true}
+	}
+	var g grantScopes
+	for _, name := range list {
+		switch name {
+		case "mouse":
+			g.mouse = true
+		case "keyboard":
+			g.keyboard = true
+		case "system":
+			g.system = true
+			g.keyboard = true
+		}
+	}
+	return g
+}
+
+// isSystemKey はOSレベルのキー/ショートカットかどうかを判定する。
+// activeKeys は現在の押下集合（Alt併用判定用）。
+func isSystemKey(code string, activeKeys map[string]bool) bool {
+	switch code {
+	case "MetaLeft", "MetaRight", "ContextMenu":
+		return true
+	case "Tab", "F4", "Escape":
+		return activeKeys["AltLeft"] || activeKeys["AltRight"]
+	case "Delete":
+		return (activeKeys["ControlLeft"] || activeKeys["ControlRight"]) &&
+			(activeKeys["AltLeft"] || activeKeys["AltRight"])
+	}
+	return false
+}
+
 func (a *agent) handleInput(c *wsConn, viewer string, raw json.RawMessage) {
 	// 認可確認と注入を同じ排他区間で行い、同意OFF/panicとの競合で
 	// 解放後にdownが残る経路を潰す。
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !a.controlEnabled || !a.grantedViewers[viewer] {
+	grant, granted := a.grantedViewers[viewer]
+	if !a.controlEnabled || !granted {
+		return
+	}
+	if !grant.expires.IsZero() && time.Now().After(grant.expires) {
+		delete(a.grantedViewers, viewer)
 		return
 	}
 	var m inputMessage
@@ -323,6 +380,27 @@ func (a *agent) handleInput(c *wsConn, viewer string, raw json.RawMessage) {
 		}
 	} else if !validateRate(&c.rateInput, 200, now) {
 		return
+	}
+	// 権限分離（H4）: 解放系（up / key up）は権限取消後も通し残留を防ぐ。
+	releaseOnly := m.T == "up" || (m.T == "key" && m.Down != nil && !*m.Down)
+	if !releaseOnly {
+		switch m.T {
+		case "move", "down", "wheel":
+			if !grant.mouse {
+				return
+			}
+		case "text":
+			if !grant.keyboard {
+				return
+			}
+		case "key":
+			if !grant.keyboard {
+				return
+			}
+			if isSystemKey(m.Code, a.activeKeys) && !grant.system {
+				return
+			}
+		}
 	}
 	switch m.T {
 	case "move":
@@ -338,11 +416,14 @@ func (a *agent) handleInput(c *wsConn, viewer string, raw json.RawMessage) {
 		if x, y, ok := a.mapPointLocked(*m.X, *m.Y); ok {
 			if down {
 				a.activeButtons[*m.Btn] = true
-			} else {
+				platformMouseButtonAt(x, y, *m.Btn, true)
+			} else if a.activeButtons[*m.Btn] {
+				// 自分が押したボタンだけ解放する（ホスト本人の物理
+				// ドラッグを閲覧者のupで解放しない）。
 				delete(a.activeButtons, *m.Btn)
+				platformMouseButtonAt(x, y, *m.Btn, false)
 			}
-			platformMouseButtonAt(x, y, *m.Btn, down)
-		} else if !down {
+		} else if !down && a.activeButtons[*m.Btn] {
 			// 写像失敗時のdownは現在カーソル位置で押さない。
 			// upだけは押下残留防止のため解放する。
 			delete(a.activeButtons, *m.Btn)
@@ -360,10 +441,11 @@ func (a *agent) handleInput(c *wsConn, viewer string, raw json.RawMessage) {
 		}
 		if *m.Down {
 			a.activeKeys[m.Code] = true
-		} else {
+			platformSendKey(scan, true)
+		} else if a.activeKeys[m.Code] {
 			delete(a.activeKeys, m.Code)
+			platformSendKey(scan, false)
 		}
-		platformSendKey(scan, *m.Down)
 	case "text":
 		platformSendUnicode(*m.S)
 	}
@@ -374,6 +456,7 @@ type envelope struct {
 	Code   string          `json:"code"`
 	Token  string          `json:"token"`
 	Viewer string          `json:"viewer"`
+	Scopes []string        `json:"scopes"`
 	ID     string          `json:"id"`
 	W      int             `json:"w"`
 	H      int             `json:"h"`
@@ -446,10 +529,13 @@ func (a *agent) handleMessage(c *wsConn, raw string) {
 		}
 		// コードは単回使用。成功直後に失効させ、新コードへ差し替える。
 		a.rotatePairingCodeLocked()
+		// 世代切替の瞬間に押下中キー/ボタンを解放する。旧接続の
+		// close処理は現行世代でないため解放をスキップする（high残留対策）。
+		a.releaseInputsLocked()
 		a.pairedToken = hex.EncodeToString(tokenBytes)
 		a.pairedOrigin = c.origin
 		a.tokenExpires = now.Add(12 * time.Hour)
-		a.grantedViewers = map[string]bool{}
+		a.grantedViewers = map[string]grantScopes{}
 		a.targetDisplay = nil
 		token := a.pairedToken
 		var others []*wsConn
@@ -462,8 +548,10 @@ func (a *agent) handleMessage(c *wsConn, raw string) {
 		for _, other := range others {
 			other.close()
 		}
+		a.mu.Lock()
 		c.authenticated = true
 		c.token = token
+		a.mu.Unlock()
 		sendJSON(c, map[string]any{"t": "paired", "token": token})
 		a.mu.Lock()
 		status := a.statusMessage()
@@ -484,19 +572,31 @@ func (a *agent) handleMessage(c *wsConn, raw string) {
 
 	switch msg.T {
 	case "grant":
-		// Record the grant even while local consent is off; input stays
-		// gated by controlEnabled, so approval order does not matter.
-		if msg.Viewer != "" {
-			a.mu.Lock()
-			if len(a.grantedViewers) < 4 || a.grantedViewers[msg.Viewer] {
-				a.grantedViewers[msg.Viewer] = true
-			}
-			enabled := a.controlEnabled
-			a.mu.Unlock()
+		// 同意OFF中は記録しない（後からONで旧grantが復活しない）。
+		// 結果は grant-result で必ず応答し、無言失敗をなくす。
+		a.mu.Lock()
+		enabled := a.controlEnabled
+		ok := false
+		reason := ""
+		if msg.Viewer == "" {
+			reason = "invalid-viewer"
+		} else if !enabled {
+			reason = "control-disabled"
+		} else if _, exists := a.grantedViewers[msg.Viewer]; exists || len(a.grantedViewers) < 4 {
+			scopes := parseScopes(msg.Scopes)
+			scopes.expires = time.Now().Add(30 * time.Minute)
+			a.grantedViewers[msg.Viewer] = scopes
+			ok = true
+		} else {
+			reason = "limit"
+		}
+		a.mu.Unlock()
+		if ok {
 			delete(c.seqByViewer, msg.Viewer)
-			if !enabled {
-				sendJSON(c, map[string]any{"t": "status", "state": "control-disabled", "detail": "エージェント側の操作許可がOFFです"})
-			}
+		}
+		sendJSON(c, map[string]any{"t": "grant-result", "viewer": msg.Viewer, "ok": ok, "reason": reason})
+		if !enabled {
+			sendJSON(c, map[string]any{"t": "status", "state": "control-disabled", "detail": "エージェント側の操作許可がOFFです"})
 		}
 	case "revoke":
 		a.mu.Lock()
@@ -555,34 +655,45 @@ func (a *agent) serveWS(w http.ResponseWriter, r *http.Request) {
 	}
 	a.pendingClients++
 	a.mu.Unlock()
+	registered := false
+	defer func() {
+		if !registered {
+			a.mu.Lock()
+			a.pendingClients--
+			a.mu.Unlock()
+		}
+	}()
 	c, err := wsAccept(w, r)
-	a.mu.Lock()
-	a.pendingClients--
-	a.mu.Unlock()
 	if err != nil {
 		return
 	}
 	c.origin = origin
+	authDeadline := time.Now().Add(30 * time.Second)
 	c.onActivity = func() {
-		deadline := 90 * time.Second
-		if !c.authenticated {
-			deadline = 30 * time.Second
+		// 未認証接続はpong/メッセージで延命できない（絶対期限30秒）。
+		a.mu.Lock()
+		authenticated := c.authenticated
+		a.mu.Unlock()
+		if authenticated {
+			c.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		}
-		c.conn.SetReadDeadline(time.Now().Add(deadline))
 	}
 	a.mu.Lock()
+	// 予約枠の解放と登録を同一区間で行い、上限8を超える隙間をなくす。
+	a.pendingClients--
 	a.clients[c] = true
+	registered = true
 	a.mu.Unlock()
 	sendJSON(c, map[string]any{"t": "hello", "kind": "exe", "version": version})
 	defer func() {
-		wasAuthenticated := c.authenticated
 		a.mu.Lock()
+		wasAuthenticated := c.authenticated
 		delete(a.clients, c)
 		// 自分の世代が現行の場合のみ失効させる。再ペアリング直後に
 		// 旧接続の切断処理が新しいtoken/grantを消さないようにする。
 		isCurrent := wasAuthenticated && c.token != "" && a.pairedToken == c.token
 		if isCurrent {
-			a.grantedViewers = map[string]bool{}
+			a.grantedViewers = map[string]grantScopes{}
 			a.pairedToken = ""
 			a.pairedOrigin = ""
 			a.targetDisplay = nil
@@ -605,11 +716,14 @@ func (a *agent) serveWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	for {
-		deadline := 90 * time.Second
-		if !c.authenticated {
-			deadline = 30 * time.Second
+		a.mu.Lock()
+		authenticated := c.authenticated
+		a.mu.Unlock()
+		if authenticated {
+			c.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		} else {
+			c.conn.SetReadDeadline(authDeadline)
 		}
-		c.conn.SetReadDeadline(time.Now().Add(deadline))
 		raw, err := c.readMessage(4096)
 		if err != nil {
 			return

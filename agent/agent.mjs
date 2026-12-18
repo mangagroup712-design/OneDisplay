@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { WebSocketServer, WebSocket } from "ws";
-import { mapNormalizedPoint, originAllowed, parseJsonConfig, resolveControlConsent, validateInputMessage, validateRate } from "./core.mjs";
+import { inputAllowedByScopes, mapNormalizedPoint, originAllowed, parseGrantScopes, parseJsonConfig, resolveControlConsent, validateInputMessage, validateRate } from "./core.mjs";
 import { scanCodeForCode } from "./input-map.mjs";
 
 // Single instance only, on a fixed port. Silently taking the next port when
@@ -42,7 +42,8 @@ rotatePairingCode();
 let targetDisplay = null;
 let activeKeys = new Set();
 let activeButtons = new Set();
-const grantedViewers = new Map();
+const grantedViewers = new Map(); // viewer -> {mouse,keyboard,system,expiresAt}
+
 
 let windows;
 try {
@@ -133,13 +134,19 @@ function panic() {
 }
 
 let wss;
+let pendingClients = 0;
 function startServer() {
   wss = new WebSocketServer({
     host: "127.0.0.1",
     port,
     maxPayload: 4096,
     verifyClient: ({ req }, done) => {
-      if (wss && wss.clients.size >= 8) return done(false, 503, "too many connections");
+      if (wss && wss.clients.size + pendingClients >= 8) return done(false, 503, "too many connections");
+      pendingClients++;
+      req._odPending = true;
+      req.on("close", () => {
+        if (req._odPending) { req._odPending = false; pendingClients = Math.max(0, pendingClients - 1); }
+      });
       if (!hostAllowed(req)) return done(false, 403, "host rejected");
       if (!originAllowed(req.headers.origin)) return done(false, 403, "origin rejected");
       done(true);
@@ -157,6 +164,7 @@ function startServer() {
     console.error(error);
   });
   wss.on("connection", (ws, request) => {
+    if (request._odPending) { request._odPending = false; pendingClients = Math.max(0, pendingClients - 1); }
     const origin = request.headers.origin;
     let authenticated = false;
     const rate = { move: [], input: [] };
@@ -204,6 +212,8 @@ function startServer() {
         pairedToken = crypto.randomBytes(32).toString("hex");
         ws.pairedTokenValue = pairedToken;
         tokenExpiresAt = now + 12 * 60 * 60 * 1000;
+        // 世代切替の瞬間に押下中キー/ボタンを解放する（残留対策）。
+        releaseInputs();
         grantedViewers.clear();
         targetDisplay = null;
         rotatePairingCode(); // 単回使用
@@ -227,14 +237,17 @@ function startServer() {
       // 入力以外のメッセージにも頻度制限を付ける。
       if (message.t !== "input" && !validateRate(rate, "input", Date.now())) return;
       if (message.t === "grant") {
-        // トレイ許可がOFFでも承認自体は記録する。入力は controlEnabled が
-        // ONになるまで実行されないので、承認とトレイ許可の順序に依存しない。
-        if (typeof message.viewer === "string"
-          && (grantedViewers.size < 4 || grantedViewers.has(message.viewer))) {
-          grantedViewers.set(message.viewer, true);
-          // 閲覧ページ再読み込みで seq が 0 に戻っても移動が捨てられないよう初期化する
+        // 同意OFF中は記録しない（ONで旧grantが復活しない）。結果は必ず応答する。
+        let ok = false;
+        let reason = "";
+        if (typeof message.viewer !== "string" || message.viewer === "") reason = "invalid-viewer";
+        else if (!controlEnabled) reason = "control-disabled";
+        else if (grantedViewers.has(message.viewer) || grantedViewers.size < 4) {
+          grantedViewers.set(message.viewer, { ...parseGrantScopes(message.scopes), expiresAt: Date.now() + 30 * 60 * 1000 });
           seqByViewer.delete(message.viewer);
-        }
+          ok = true;
+        } else reason = "limit";
+        send(ws, { t: "grant-result", viewer: message.viewer, ok, reason });
         if (!controlEnabled) {
           send(ws, { t: "status", state: "control-disabled", detail: "エージェント側の操作許可がOFFです" });
         }
@@ -242,8 +255,11 @@ function startServer() {
         if (typeof message.viewer === "string" && grantedViewers.delete(message.viewer)) releaseInputs();
         if (typeof message.viewer === "string") seqByViewer.delete(message.viewer);
       } else if (message.t === "input") {
-        if (!controlEnabled || !grantedViewers.has(message.viewer)) return;
+        const grant = grantedViewers.get(message.viewer);
+        if (!controlEnabled || !grant) return;
+        if (grant.expiresAt && Date.now() > grant.expiresAt) { grantedViewers.delete(message.viewer); return; }
         if (!validateInputMessage(message.m)) return;
+        if (!inputAllowedByScopes(grant, message.m, activeKeys)) return;
         const kind = message.m.t === "move" ? "move" : "input";
         if (!validateRate(rate, kind, Date.now())) return;
         const monitor = targetDisplay || windows?.primaryDisplay?.() || null;
@@ -258,12 +274,14 @@ function startServer() {
           if (!Number.isInteger(message.m.btn)) return;
           const point = mapNormalizedPoint(message.m, desktop, monitor);
           if (point && windows?.mouseButtonAt) {
-            if (message.m.t === "down") activeButtons.add(message.m.btn);
-            else activeButtons.delete(message.m.btn);
-            windows.mouseButtonAt(point, message.m.btn, message.m.t === "down");
-          } else if (message.m.t === "up") {
-            // 写像失敗時のdownは現在カーソル位置で押さない。upだけ解放する。
-            activeButtons.delete(message.m.btn);
+            if (message.m.t === "down") {
+              activeButtons.add(message.m.btn);
+              windows.mouseButtonAt(point, message.m.btn, true);
+            } else if (activeButtons.delete(message.m.btn)) {
+              // 自分が押したボタンだけ解放（ホスト本人の物理ドラッグ保護）。
+              windows.mouseButtonAt(point, message.m.btn, false);
+            }
+          } else if (message.m.t === "up" && activeButtons.delete(message.m.btn)) {
             windows?.mouseButton(message.m.btn, false);
           }
         } else if (message.m.t === "wheel") {
@@ -275,9 +293,12 @@ function startServer() {
         } else if (message.m.t === "key") {
           const scan = scanCodeForCode(message.m.code);
           if (!scan) return;
-          if (message.m.down) activeKeys.add(message.m.code);
-          else activeKeys.delete(message.m.code);
-          windows?.sendKey(scan, message.m.down);
+          if (message.m.down) {
+            activeKeys.add(message.m.code);
+            windows?.sendKey(scan, true);
+          } else if (activeKeys.delete(message.m.code)) {
+            windows?.sendKey(scan, false);
+          }
         } else if (message.m.t === "text") {
           windows?.sendUnicode(message.m.s);
         }

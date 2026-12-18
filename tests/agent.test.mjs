@@ -1,7 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  inputAllowedByScopes,
+  isSystemKey,
   mapNormalizedPoint,
+  parseGrantScopes,
   monitorAspectMatches,
   originAllowed,
   parseJsonConfig,
@@ -77,4 +80,27 @@ test("agent accepts the production origin and local dev origins only", () => {
   assert.equal(originAllowed("http://1display.max7.work"), false);
   assert.equal(originAllowed("null"), false);
   assert.equal(originAllowed(undefined), false);
+});
+
+test("grant scopes separate mouse, keyboard and system keys (H4)", () => {
+  assert.deepEqual(parseGrantScopes(undefined), { mouse: true, keyboard: true, system: false });
+  assert.deepEqual(parseGrantScopes(["mouse"]), { mouse: true, keyboard: false, system: false });
+  assert.deepEqual(parseGrantScopes(["system"]), { mouse: false, keyboard: true, system: true });
+  assert.deepEqual(parseGrantScopes(["bogus"]), { mouse: false, keyboard: false, system: false });
+  const mouseOnly = parseGrantScopes(["mouse"]);
+  const none = new Set();
+  assert.equal(inputAllowedByScopes(mouseOnly, { t: "down", btn: 0, x: 0, y: 0 }, none), true);
+  assert.equal(inputAllowedByScopes(mouseOnly, { t: "key", code: "KeyA", down: true }, none), false);
+  assert.equal(inputAllowedByScopes(mouseOnly, { t: "text", s: "a" }, none), false);
+  // 解放系は権限外でも通す
+  assert.equal(inputAllowedByScopes(mouseOnly, { t: "up", btn: 0, x: 0, y: 0 }, none), true);
+  assert.equal(inputAllowedByScopes(mouseOnly, { t: "key", code: "KeyA", down: false }, none), true);
+  const keyboard = parseGrantScopes(["keyboard"]);
+  assert.equal(inputAllowedByScopes(keyboard, { t: "key", code: "KeyA", down: true }, none), true);
+  assert.equal(inputAllowedByScopes(keyboard, { t: "key", code: "MetaLeft", down: true }, none), false);
+  assert.equal(inputAllowedByScopes(keyboard, { t: "key", code: "Tab", down: true }, new Set(["AltLeft"])), false);
+  const system = parseGrantScopes(["system"]);
+  assert.equal(inputAllowedByScopes(system, { t: "key", code: "MetaLeft", down: true }, none), true);
+  assert.equal(isSystemKey("F4", new Set(["AltRight"])), true);
+  assert.equal(isSystemKey("F4", none), false);
 });

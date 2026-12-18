@@ -15,6 +15,7 @@ let wakeLock = null;
 let viewportTimer = 0;
 let resizeObserver = null;
 let controlGranted = false;
+let controlScopes = new Set(); // H4: mouse / keyboard / system
 let joining = false;
 let blackoutActive = false;
 const pressedPhysicalKeys = new Set();
@@ -34,9 +35,17 @@ function setInputTimer(fn, ms) {
 
 function setControlGranted(granted) {
   controlGranted = granted;
+  if (!granted) controlScopes = new Set();
   document.getElementById("viewer-panel")?.classList.toggle("control-granted", granted);
 }
 let agentReady = false;
+// 拒否・取消など直近の操作結果。周期的なagent-statusで上書きしない。
+// 次に操作リクエストを送るか退出するまで保持する。
+let stickyControlStatus = "";
+function setStickyControlStatus(text) {
+  stickyControlStatus = text;
+  $("control-status").textContent = text;
+}
 let userUnmuted = false;
 let controlRequestTimer = 0;
 let moveSequence = 0;
@@ -76,6 +85,12 @@ let heldButtons = 0;
 
 function sendInput(message, channel = "reliable") {
   if (!controlGranted) return;
+  // H4権限分離（最終判定はエージェント側。ここは無駄送信の抑止）。
+  const releaseOnly = message.t === "up" || (message.t === "key" && !message.down);
+  if (!releaseOnly) {
+    if (["move", "down", "wheel"].includes(message.t) && !controlScopes.has("mouse")) return;
+    if ((message.t === "key" || message.t === "text") && !controlScopes.has("keyboard")) return;
+  }
   // ブラックアウト中は新規入力を止める（解放系だけ通す）。
   if (blackoutActive && !(message.t === "up" || (message.t === "key" && !message.down))) return;
   if (message.t === "down") heldButtons++;
@@ -152,9 +167,10 @@ const DENY_REASONS = {
 
 function updateControlStatusText() {
   if (!controlGranted) return;
+  const scopeText = [...controlScopes].map((scope) => ({ mouse: "マウス", keyboard: "キーボード", system: "システムショートカット" }[scope] || scope)).join("・");
   $("control-status").textContent = agentReady
-    ? "操作できます。映像を直接タップ／クリックするか、下のパッドで操作してください。"
-    : "共有側が承認しました。エージェントの準備（ペアリング／トレイ許可）が済むと操作が始まります。";
+    ? `操作できます（許可: ${scopeText}）。映像を直接タップ／クリックするか、下のパッドで操作してください。`
+    : `共有側が承認しました（許可: ${scopeText}）。エージェントの準備（ペアリング／トレイ許可）が済むと操作が始まります。`;
 }
 
 function clearControlRequestTimer() {
@@ -185,7 +201,7 @@ function resetControlUi(statusText) {
   releaseAllInputs();
   setControlGranted(false);
   clearControlRequestTimer();
-  if (statusText) $("control-status").textContent = statusText;
+  if (statusText) setStickyControlStatus(statusText);
   $("keyboard-btn").classList.add("hidden");
   $("special-keybar").classList.add("hidden");
   $("touchpad").classList.add("hidden");
@@ -203,12 +219,15 @@ function receiveControlMessage(raw) {
   }
   if (!message || typeof message !== "object" || typeof message.t !== "string") return;
   if (message.t === "control-grant") {
+    controlScopes = new Set(Array.isArray(message.scopes) && message.scopes.length
+      ? message.scopes.filter((scope) => ["mouse", "keyboard", "system"].includes(scope))
+      : ["mouse", "keyboard"]);
     setControlGranted(true);
     clearControlRequestTimer();
     updateControlStatusText();
-    $("keyboard-btn").classList.remove("hidden");
-    $("special-keybar").classList.remove("hidden");
-    $("touchpad").classList.remove("hidden");
+    $("keyboard-btn").classList.toggle("hidden", !controlScopes.has("keyboard"));
+    $("special-keybar").classList.toggle("hidden", !controlScopes.has("keyboard"));
+    $("touchpad").classList.toggle("hidden", !controlScopes.has("mouse"));
     $("control-request-btn").classList.remove("hidden");
     $("control-request-btn").disabled = true;
     setControlButton(true);
@@ -218,7 +237,7 @@ function receiveControlMessage(raw) {
     for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
     activePointers.clear();
     clearControlRequestTimer();
-    $("control-status").textContent = `操作要求は拒否されました: ${DENY_REASONS[message.reason] || message.reason || "不明"}`;
+    setStickyControlStatus(`操作要求は拒否されました: ${DENY_REASONS[message.reason] || message.reason || "不明"}`);
     $("keyboard-btn").classList.add("hidden");
     $("special-keybar").classList.add("hidden");
     $("touchpad").classList.add("hidden");
@@ -231,7 +250,7 @@ function receiveControlMessage(raw) {
     for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
     activePointers.clear();
     clearControlRequestTimer();
-    $("control-status").textContent = "共有側が操作許可を停止しました。";
+    setStickyControlStatus("共有側が操作許可を停止しました。");
     $("keyboard-btn").classList.add("hidden");
     $("special-keybar").classList.add("hidden");
     $("touchpad").classList.add("hidden");
@@ -242,22 +261,42 @@ function receiveControlMessage(raw) {
     agentReady = message.state === "connected";
     refreshRequestButton();
     updateControlStatusText();
-    const reasonText = message.reason === "agent-off"
-      || message.detail === "エージェント側の操作許可がOFFです"
-      || message.detail === "共有側のエージェント許可がOFFです"
-      ? "共有側でエージェントの「リモート操作を許可する」にチェックを入れてください。"
-      : message.reason === "control-off"
-        ? "共有側の「リモート操作を許可する」スイッチがOFFです。"
-        : null;
-    $("agent-status").textContent = message.state === "none"
+    // 未起動・未ペアリング・トレイ許可OFFを区別する（旧形式の
+    // agent-off/detailだけのメッセージもフォールバックで読む）。
+    const agentState = message.agentState
+      || (message.state === "connected" ? "ready"
+        : message.state === "none" || message.reason === "agent-none" ? "none"
+          : message.reason === "agent-unpaired" ? "unpaired"
+            : message.reason === "agent-off"
+              || message.detail === "エージェント側の操作許可がOFFです"
+              || message.detail === "共有側のエージェント許可がOFFです" ? "tray-off"
+              : null);
+    const agentText = agentState === "none"
       ? "共有側に操作用エージェントがありません。操作入力は送信されません。"
-      : message.state === "connected"
-        ? "共有側の操作用エージェントに接続しています。"
-        : reasonText || `操作用エージェントの状態: ${message.detail || message.state}`;
-    if (!controlGranted && !controlRequestPending) {
+      : agentState === "unpaired"
+        ? "共有側のエージェントは起動していますが、未ペアリングです。操作入力は送信されません。"
+        : agentState === "tray-off"
+          ? "共有側のエージェントはペアリング済みですが、「リモート操作を許可する」がOFFです。操作入力は送信されません。"
+          : agentState === "ready" || message.state === "connected"
+            ? "共有側の操作用エージェントに接続しています。"
+            : `操作用エージェントの状態: ${message.detail || message.state}`;
+    $("agent-status").textContent = agentText;
+    // 拒否・取消などの直近結果はagent-statusで上書きしない。
+    if (!controlGranted && !controlRequestPending && !stickyControlStatus) {
+      const blockers = [];
+      if (message.reason === "control-off") {
+        blockers.push("共有側の「リモート操作を許可する」スイッチがOFFです。");
+      }
+      if (agentState === "none") {
+        blockers.push("共有側で操作用エージェント（OneDisplayAgent.exe）を起動してください。");
+      } else if (agentState === "unpaired") {
+        blockers.push("共有側でエージェントのペアリングを完了してください。");
+      } else if (agentState === "tray-off") {
+        blockers.push("共有側でエージェントの「リモート操作を許可する」にチェックを入れてください。");
+      }
       $("control-status").textContent = agentReady
         ? "操作リクエストを送れます。"
-        : `操作リクエストは送れます。ただし操作開始には共有側の準備が必要です。${reasonText || "共有側のエージェント準備（ペアリング／トレイ許可）が済むまで操作は始まりません。"}`;
+        : `操作リクエストは送れます。ただし操作開始には共有側の準備が必要です。${blockers.join("") || "共有側のエージェント準備（ペアリング／トレイ許可）が済むまで操作は始まりません。"}`;
     }
   } else if (message.t === "blackout") {
     blackoutActive = Boolean(message.on);
@@ -712,8 +751,11 @@ async function checkRoom() {
 function send(data) {
   const current = connection;
   if (!current) return;
+  // 送信時点の接続世代に束縛し、実行時・再試行時に照合する。
+  // 退出→再参加後に旧answer/候補が新接続へ混入しない。
   current.sendQueue = (current.sendQueue ?? Promise.resolve()).then(async () => {
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (connection !== current) return;
       try {
         await api("/api/signal", {
           room: current.room, id: current.id, token: current.token, data,
@@ -721,8 +763,10 @@ function send(data) {
         return;
       } catch (error) {
         if (attempt === 2 || connection !== current) {
-          console.warn("接続情報を送信できませんでした。", error);
-          if (connection === current) showBanner("接続情報を送信できませんでした。接続し直してください。");
+          if (connection === current) {
+            console.warn("接続情報を送信できませんでした。", error);
+            showBanner("接続情報を送信できませんでした。接続し直してください。");
+          }
           return;
         }
         await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
@@ -732,27 +776,33 @@ function send(data) {
 }
 
 async function receiveSignal(peer, data) {
-  if (!connection || connection.peer !== peer) return;
+  const current = connection;
+  if (!current || current.peer !== peer) return;
+  const isCurrent = () => connection === current && current.peer === peer;
   try {
     if (data.sdp) {
       if (data.sdp.type !== "offer") return;
       await peer.setRemoteDescription(data.sdp);
-      if (!connection || connection.peer !== peer) return;
-      const pending = connection.pendingCandidates.splice(0);
+      if (!isCurrent()) return;
+      const pending = current.pendingCandidates.splice(0);
       for (const candidate of pending) {
+        if (!isCurrent()) return;
         try { await peer.addIceCandidate(candidate); } catch {}
       }
-      if (data.sdp.type === "offer") {
-        const answer = await peer.createAnswer();
-        answer.sdp = tuneSdp(answer.sdp);
-        await peer.setLocalDescription(answer);
-        send({ sdp: peer.localDescription });
-      }
+      // createAnswer以降も各await後に現行世代か照合する。
+      if (!isCurrent()) return;
+      const answer = await peer.createAnswer();
+      if (!isCurrent()) return;
+      answer.sdp = tuneSdp(answer.sdp);
+      await peer.setLocalDescription(answer);
+      if (!isCurrent()) return;
+      send({ sdp: peer.localDescription });
     } else if (data.candidate) {
       if (peer.remoteDescription) await peer.addIceCandidate(data.candidate);
-      else if (connection.pendingCandidates.length < 100) connection.pendingCandidates.push(data.candidate);
+      else if (current.pendingCandidates.length < 100) current.pendingCandidates.push(data.candidate);
     }
   } catch (error) {
+    if (!isCurrent()) return;
     console.error("WebRTC接続情報を処理できませんでした。", error);
     showBanner("共有側との接続に失敗しました。部屋番号とPINを確認して再接続してください。");
     setStatus("接続に失敗しました");
@@ -846,11 +896,14 @@ async function joinInner() {
       channels: new Map(),
       helloSent: false,
     };
-    const peer = connection.peer;
+    const currentConnection = connection;
+    const peer = currentConnection.peer;
+    const isCurrentPeer = () => connection === currentConnection && currentConnection.peer === peer;
     peer.onicecandidate = (event) => {
-      if (event.candidate) send({ candidate: event.candidate });
+      if (event.candidate && isCurrentPeer()) send({ candidate: event.candidate });
     };
     peer.ontrack = (event) => {
+      if (!isCurrentPeer()) return;
       // jitterBufferTarget=0 は環境によって映像フレームが一切出なくなる
       // ことがあるため設定しない（既定のジッターバッファに任せる）。
       // ストリームは自前で1本に統一し、届いたトラックを必ず足す。
@@ -861,13 +914,14 @@ async function joinInner() {
         remoteStream.addTrack(event.track);
       }
       if (video.srcObject !== remoteStream) video.srcObject = remoteStream;
-      event.track.addEventListener("unmute", () => attemptPlay());
+      event.track.addEventListener("unmute", () => { if (isCurrentPeer()) attemptPlay(); });
       if (event.track.kind === "audio" && !userUnmuted) $("unmute-btn").classList.remove("hidden");
       setStatus("映像を受信しています");
       attemptPlay();
       requestWakeLock();
     };
     peer.ondatachannel = (event) => {
+      if (!isCurrentPeer()) { event.channel.close(); return; }
       const channel = event.channel;
       if (!["ctrl", "input-reliable", "input-fast"].includes(channel.label)) {
         channel.close();
@@ -875,10 +929,10 @@ async function joinInner() {
       }
       const key = channel.label === "input-reliable" ? "reliable"
         : channel.label === "input-fast" ? "fast" : "ctrl";
-      connection.channels.set(key, channel);
+      currentConnection.channels.set(key, channel);
       if (key === "ctrl") {
-        channel.onmessage = (message) => receiveControlMessage(message.data);
-        channel.onopen = () => { sendViewport(); refreshRequestButton(); };
+        channel.onmessage = (message) => { if (isCurrentPeer()) receiveControlMessage(message.data); };
+        channel.onopen = () => { if (isCurrentPeer()) { sendViewport(); refreshRequestButton(); } };
       }
       channel.onclose = () => {
         if (connection?.channels.get(key) === channel) connection.channels.delete(key);
@@ -903,24 +957,30 @@ async function joinInner() {
       }
     };
 
-    connection.events = new EventSource(
+    const events = new EventSource(
       `/api/events?room=${encodeURIComponent(room)}&id=${encodeURIComponent(result.id)}&token=${encodeURIComponent(result.token)}`,
     );
-    connection.events.onopen = () => { if (connection?.peer === peer) clearBanner(); };
-    connection.events.onmessage = (event) => {
+    currentConnection.events = events;
+    const isCurrentEvents = () => connection === currentConnection && currentConnection.events === events;
+    events.onopen = () => { if (isCurrentEvents()) clearBanner(); };
+    events.onmessage = (event) => {
+      // 旧EventSourceのended/signalで新接続を落とさない。
+      if (!isCurrentEvents()) return;
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
       if (message.type === "signal") {
-        connection.signalQueue = (connection.signalQueue ?? Promise.resolve())
-          .then(() => receiveSignal(peer, message.data)).catch(() => {});
+        currentConnection.signalQueue = (currentConnection.signalQueue ?? Promise.resolve())
+          .then(() => {
+            if (isCurrentEvents()) return receiveSignal(peer, message.data);
+          }).catch(() => {});
       }
       else if (message.type === "ended") {
         setStatus("共有が終了しました");
         leave(false);
       }
     };
-    connection.events.onerror = () => {
-      if (connection) showBanner("接続サーバーとの通信を復旧しています…", "ok");
+    events.onerror = () => {
+      if (isCurrentEvents()) showBanner("接続サーバーとの通信を復旧しています…", "ok");
     };
 
     $("join-card").classList.add("hidden");
@@ -981,6 +1041,7 @@ function leave(notify = true) {
   $("touchpad").classList.add("hidden");
   latchedSpecialKeys.clear();
   for (const button of document.querySelectorAll(".special-key")) button.classList.remove("active");
+  stickyControlStatus = "";
   $("control-status").textContent = "";
   $("agent-status").textContent = "操作用エージェントの状態を確認しています。";
   current?.events?.close();
@@ -1031,6 +1092,7 @@ $("control-request-btn").addEventListener("click", () => {
     $("control-status").textContent = "接続がまだ完了していません。数秒待ってからもう一度押してください。";
     return;
   }
+  stickyControlStatus = "";
   sendOnChannel("ctrl", { t: "control-request" });
   controlRequestPending = true;
   refreshRequestButton();
@@ -1041,7 +1103,7 @@ $("control-request-btn").addEventListener("click", () => {
     controlRequestPending = false;
     refreshRequestButton();
     if (!controlGranted) {
-      $("control-status").textContent = "共有側から応答がありません。共有側で「リモート操作を許可する」がONか確認して、もう一度リクエストしてください。";
+      setStickyControlStatus("共有側から応答がありません。共有側で「リモート操作を許可する」がONか確認して、もう一度リクエストしてください。");
     }
   }, 20000);
 });

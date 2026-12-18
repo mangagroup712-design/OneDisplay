@@ -13,6 +13,82 @@ let stream = null;
 let session = null;
 let starting = false;
 let switching = false;
+// sender.track が null（切替中の無音）でも種別を判定できるよう保持する。
+const senderKinds = new WeakMap();
+// peerごとのICE再起動・再ネゴシエーション状態。receiveSignalからも参照する。
+const peerMeta = new WeakMap();
+
+function senderKind(sender) {
+  return senderKinds.get(sender) ?? sender.track?.kind ?? null;
+}
+
+// その時点で各senderへ載せるべきトラック。
+// 切替先が確定したら switchTarget、確定前（ブラックアウト中）は
+// 映像=黒・音声=無音(null)にして旧画面・旧音声を漏らさない。
+function desiredTrack(kind) {
+  if (!session) return null;
+  if (session.switchTarget) {
+    return kind === "video"
+      ? session.switchTarget.getVideoTracks()[0] ?? null
+      : session.switchTarget.getAudioTracks()[0] ?? null;
+  }
+  if (session.blackout) return kind === "video" ? session.blackTrack ?? null : null;
+  return kind === "video"
+    ? stream?.getVideoTracks()[0] ?? null
+    : stream?.getAudioTracks()[0] ?? null;
+}
+
+// peerのsenderを desiredTrack に一致させる。トラックを新規追加したら
+// true（再ネゴシエーションが必要）。初期化中のpeerへの追加は
+// addViewer側の最終照合に任せる（offer前なので再ネゴシエーション不要）。
+async function reconcilePeerTracks(id, peer) {
+  let added = false;
+  for (const kind of ["video", "audio"]) {
+    if (!session || session.peers.get(id) !== peer) break;
+    const desired = desiredTrack(kind);
+    let sender = peer.getSenders().find((item) => senderKind(item) === kind);
+    if (sender) {
+      senderKinds.set(sender, kind);
+      if (sender.track !== desired) {
+        try { await sender.replaceTrack(desired); } catch (error) {
+          console.warn("トラック差し替え失敗", error);
+        }
+      }
+    } else if (desired && !peerMeta.get(peer)?.initializing) {
+      try {
+        sender = peer.addTrack(desired, session.switchTarget ?? stream);
+      } catch (error) {
+        console.warn("トラック追加失敗", error);
+        continue;
+      }
+      senderKinds.set(sender, kind);
+      added = true;
+      try {
+        const parameters = sender.getParameters();
+        parameters.encodings = parameters.encodings?.length ? parameters.encodings : [{}];
+        if (kind === "video") {
+          parameters.encodings[0].maxBitrate = session.profile.bitrate;
+          parameters.encodings[0].maxFramerate = session.profile.fps;
+        } else {
+          parameters.encodings[0].maxBitrate = 256_000;
+        }
+        await sender.setParameters(parameters);
+      } catch (error) {
+        console.warn(`${kind}の配信設定を適用できませんでした。`, error);
+      }
+    }
+  }
+  return added;
+}
+
+async function reconcileAllPeers(current) {
+  const addedIds = [];
+  for (const [id, peer] of [...current.peers]) {
+    if (session !== current || current.peers.get(id) !== peer) continue;
+    if (await reconcilePeerTracks(id, peer)) addedIds.push(id);
+  }
+  return addedIds;
+}
 
 function showBanner(message, kind = "error") {
   banner.textContent = message;
@@ -76,7 +152,7 @@ function setAgentStatus(state, detail) {
   // エージェントが一時的に切れても承認は取り消さない。入力だけ止め、
   // 復帰したら承認済みの閲覧者をエージェントへ再登録して自動で再開する。
   if (session.agentConnected) {
-    for (const id of session.grants) sendAgent({ t: "grant", viewer: id });
+    for (const [id, scopes] of session.grants) sendAgent({ t: "grant", viewer: id, scopes });
   }
   $("agent-status").textContent = state === "connected"
     ? `ネイティブエージェントに接続済み: ${detail || ""}`
@@ -161,6 +237,13 @@ function connectAgent() {
         updateAgentDisplayUi();
       } else if (message.t === "panic") {
         setAgentStatus("control-disabled", "緊急停止");
+      } else if (message.t === "grant-result" && !message.ok && session.grants.has(message.viewer)) {
+        // エージェント側で記録されなかった許可をフロントだけ保持しない。
+        if (message.reason === "limit") {
+          revokeViewer(message.viewer);
+          showBanner("操作許可の上限（4台）に達したため、許可を取り消しました。");
+        }
+        // control-disabled はトレイ許可後に setAgentStatus が再登録する。
       }
     };
     socket.onerror = () => {
@@ -231,13 +314,29 @@ function updateControlChecklist() {
 function broadcastAgentStatus() {
   if (!session) return;
   const ready = Boolean(session.agentConnected && session.controlEnabled);
+  // 未起動・未ペアリング・トレイ許可OFFを区別して伝える。
+  // 以前は全て agent-off になり、未ペアリングでも「トレイのチェックを」
+  // と誤表示していた。
+  const agentState = session.agentConnected ? "ready"
+    : session.agentPaired ? "tray-off"
+      : session.agentSocketOpen || session.agentHello ? "unpaired"
+        : "none";
+  const reason = ready ? "ready"
+    : !session.controlEnabled ? "control-off"
+      : agentState === "tray-off" ? "agent-off"
+        : agentState === "unpaired" ? "agent-unpaired"
+          : "agent-none";
+  const detail = ready ? "操作用エージェントに接続済み"
+    : reason === "control-off" ? "共有側の「リモート操作を許可する」がOFFです"
+      : reason === "agent-off" ? "共有側のエージェント許可がOFFです"
+        : reason === "agent-unpaired" ? "共有側のエージェントが未ペアリングです"
+          : "共有側に操作用エージェントがありません";
   for (const id of session.peers.keys()) sendControl(id, {
     t: "agent-status",
-    state: ready ? "connected" : "error",
-    reason: ready ? "ready" : !session.controlEnabled ? "control-off" : "agent-off",
-    detail: ready ? "操作用エージェントに接続済み"
-      : !session.controlEnabled ? "共有側の「リモート操作を許可する」がOFFです"
-      : "共有側のエージェント許可がOFFです",
+    state: ready ? "connected" : agentState === "none" ? "none" : "error",
+    agentState,
+    reason,
+    detail,
   });
 }
 
@@ -251,7 +350,7 @@ function updateControlUi() {
     : "PINなしのためリモート操作は利用できません。使う場合は共有を停止してPINを設定し直してください。";
   $("control-indicator").classList.toggle("hidden", !session?.grants.size);
   $("control-indicator").textContent = session?.grants.size
-    ? `リモート操作を許可中: ${session.grants.size}台`
+    ? `リモート操作を許可中: ${session.grants.size}台（${[...session.grants.values()].map((scopes) => scopes.map((s) => ({ mouse: "マウス", keyboard: "キー", system: "システム" }[s] || s)).join("+")).join(", ")}）`
     : "リモート操作は許可されていません";
   updateControlChecklist();
   updateViewerResolutions();
@@ -298,7 +397,7 @@ function revokeViewer(id) {
 
 function revokeAll() {
   if (!session) return;
-  for (const id of new Set([...session.grants, ...session.pendingRequests])) revokeViewer(id);
+  for (const id of new Set([...session.grants.keys(), ...session.pendingRequests])) revokeViewer(id);
 }
 
 function handleControlRequest(id) {
@@ -315,6 +414,9 @@ function handleControlRequest(id) {
     return;
   }
   session.pendingRequests.add(id);
+  $("scope-mouse").checked = true;
+  $("scope-keyboard").checked = true;
+  $("scope-system").checked = false;
   $("control-dialog").dataset.viewer = id;
   $("control-dialog-message").textContent = `閲覧端末「${id}」から操作要求が届きました。相手と共有対象を確認してください。`
     + (session.agentConnected ? "" : "（エージェント未準備のため、承認してもペアリングとトレイ許可が済むまで操作は始まりません）");
@@ -339,9 +441,17 @@ function approveControlRequest(approved) {
     denyControl(id, reason);
     return;
   }
-  session.grants.add(id);
-  sendControl(id, { t: "control-grant" });
-  sendAgent({ t: "grant", viewer: id });
+  const scopes = [];
+  if ($("scope-mouse").checked) scopes.push("mouse");
+  if ($("scope-keyboard").checked) scopes.push("keyboard");
+  if ($("scope-system").checked) scopes.push("system");
+  if (!scopes.length) {
+    denyControl(id, "user-denied");
+    return;
+  }
+  session.grants.set(id, scopes);
+  sendControl(id, { t: "control-grant", scopes });
+  sendAgent({ t: "grant", viewer: id, scopes });
   broadcastAgentStatus();
   updateControlUi();
 }
@@ -382,6 +492,11 @@ function receiveControlMessage(id, channelName, raw) {
 function send(to, data) {
   const current = session;
   if (!current) return;
+  // 送信時点のpeer世代に束縛する。同IDで再参加した新peerへ
+  // 旧offer/候補が混入しないよう、実行時・再試行時に照合する。
+  const peer = current.peers.get(to);
+  if (!peer) return;
+  const isCurrent = () => session === current && current.peers.get(to) === peer;
   current.sendQueueLengths ??= new Map();
   const pending = current.sendQueueLengths.get(to) ?? 0;
   if (pending >= 64 && data.candidate) return; // 候補の滞留を上限で切る
@@ -389,15 +504,18 @@ function send(to, data) {
   const queue = current.sendQueues.get(to) ?? Promise.resolve();
   const task = queue.then(async () => {
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (!isCurrent()) return; // 世代不一致のキューは破棄する
       try {
         await api("/api/signal", {
           room: current.room, id: "host", token: current.token, to, data,
         });
         return;
       } catch (error) {
-        if (attempt === 2 || session !== current) {
-          console.warn("接続情報を送信できませんでした。", error);
-          if (session === current) showBanner("閲覧端末への接続情報の送信に失敗しました。再接続してください。");
+        if (attempt === 2 || !isCurrent()) {
+          if (isCurrent()) {
+            console.warn("接続情報を送信できませんでした。", error);
+            showBanner("閲覧端末への接続情報の送信に失敗しました。再接続してください。");
+          }
           return;
         }
         await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
@@ -448,32 +566,51 @@ function queueSignal(id, peer, data) {
   const current = session;
   if (!current) return;
   const queue = current.signalQueues.get(id) ?? Promise.resolve();
-  current.signalQueues.set(id, queue.then(() => receiveSignal(id, peer, data)).catch(() => {}));
+  current.signalQueues.set(id, queue.then(() => {
+    if (session !== current || current.peers.get(id) !== peer) return;
+    return receiveSignal(id, peer, data);
+  }).catch(() => {}));
 }
 
 async function receiveSignal(id, peer, data) {
-  if (!session || session.peers.get(id) !== peer) return;
+  const current = session;
+  if (!current || current.peers.get(id) !== peer) return;
+  const isCurrent = () => session === current && current.peers.get(id) === peer;
   try {
     if (data.sdp) {
       if (data.sdp.type !== "answer") return;
       await peer.setRemoteDescription(data.sdp);
-      const pending = session.pendingCandidates.get(id) ?? [];
-      session.pendingCandidates.delete(id);
+      // await中に同ID再参加していたら、新peerの候補を消費しない。
+      if (!isCurrent()) return;
+      const meta = peerMeta.get(peer);
+      if (meta) {
+        // answer受信でICE再起動待ちを解除する。
+        meta.restarting = false;
+        window.clearTimeout(meta.answerTimer);
+        meta.answerTimer = 0;
+        meta.candidateCount = 0;
+      }
+      const pending = current.pendingCandidates.get(id) ?? [];
+      current.pendingCandidates.delete(id);
       for (const candidate of pending) {
+        if (!isCurrent()) return;
         try { await peer.addIceCandidate(candidate); } catch {}
       }
+      if (!isCurrent()) return;
+      meta?.handleAnswer?.();
       clearBanner();
     } else if (data.candidate) {
       if (peer.remoteDescription) await peer.addIceCandidate(data.candidate);
       else {
-        const pending = session.pendingCandidates.get(id) ?? [];
+        const pending = current.pendingCandidates.get(id) ?? [];
         if (pending.length < 100) {
           pending.push(data.candidate);
-          session.pendingCandidates.set(id, pending);
+          current.pendingCandidates.set(id, pending);
         }
       }
     }
   } catch (error) {
+    if (!isCurrent()) return;
     console.warn("WebRTC接続情報を適用できませんでした。", error);
     showBanner("接続情報を処理できませんでした。両方の端末で接続し直してください。");
   }
@@ -491,78 +628,156 @@ async function addViewer(id) {
   session.channels.set(id, channels);
   session.viewerInfo.set(id, { viewport: null, caps: null, limits: {} });
   const isCurrent = () => session?.peers.get(id) === peer;
+  const meta = {
+    candidateCount: 0,
+    iceRestarts: 0,
+    disconnectTimer: 0,
+    answerTimer: 0,
+    restarting: false,
+    negotiating: false,
+    renegotiateNeeded: false,
+    restartNeeded: false,
+    initializing: true,
+    handleAnswer: null,
+    requestRenegotiation: null,
+  };
+  peerMeta.set(peer, meta);
   channels.ctrl.onmessage = (event) => { if (isCurrent()) receiveControlMessage(id, "ctrl", event.data); };
-  channels.ctrl.onopen = () => { if (isCurrent()) broadcastAgentStatus(); };
+  channels.ctrl.onopen = () => {
+    if (!isCurrent()) return;
+    // 切替中に参加した閲覧者にも現在のブラックアウト状態を通知する。
+    sendControl(id, { t: "blackout", on: Boolean(session.blackout) });
+    broadcastAgentStatus();
+  };
   channels.reliable.onmessage = (event) => { if (isCurrent()) receiveControlMessage(id, "input-reliable", event.data); };
   channels.fast.onmessage = (event) => { if (isCurrent()) receiveControlMessage(id, "input-fast", event.data); };
   updateCount();
-  let candidateCount = 0;
   peer.onicecandidate = (event) => {
     if (!event.candidate || !isCurrent()) return;
-    if (++candidateCount > 200) return;
+    if (++meta.candidateCount > 200) return;
     send(id, { candidate: event.candidate });
   };
-  let iceRestarts = 0;
-  let disconnectTimer = 0;
-  let answerTimer = 0;
-  let restarting = false;
-  const armAnswerTimer = () => {
-    window.clearTimeout(answerTimer);
-    answerTimer = window.setTimeout(() => {
-      if (isCurrent() && peer.connectionState !== "connected") restartIce();
+  const armAnswerTimer = (isRestart = false) => {
+    window.clearTimeout(meta.answerTimer);
+    meta.answerTimer = window.setTimeout(() => {
+      meta.answerTimer = 0;
+      if (!isCurrent()) return;
+      // answer期限まで「再起動中」とし、期限切れで初めて次を許可する。
+      if (isRestart) meta.restarting = false;
+      if (peer.connectionState !== "connected" || peer.signalingState !== "stable") restartIce();
     }, 15_000);
   };
   const restartIce = async () => {
-    if (!isCurrent() || restarting) return;
-    if (iceRestarts >= 3) {
+    if (!isCurrent() || meta.restarting) return;
+    if (meta.negotiating) {
+      meta.restartNeeded = true;
+      return;
+    }
+    if (meta.iceRestarts >= 3) {
       sendControl(id, { t: "control-revoke" });
       removeViewer(id);
       return;
     }
-    restarting = true;
-    iceRestarts += 1;
+    // offer生成中だけでなくanswer受信/期限まで再起動中として
+    // 重複トリガーを吸収し、再起動予算を短時間で消費しない。
+    meta.restarting = true;
+    meta.restartNeeded = false;
+    meta.renegotiateNeeded = false; // 再起動offerに新トラックも含まれる
+    meta.iceRestarts += 1;
+    meta.candidateCount = 0;
+    meta.negotiating = true;
     try {
       const offer = await peer.createOffer({ iceRestart: true });
-      if (session?.peers.get(id) !== peer) return;
+      if (!isCurrent()) { meta.restarting = false; return; }
       offer.sdp = tuneSdp(offer.sdp);
       await peer.setLocalDescription(offer);
-      if (session?.peers.get(id) !== peer) return;
+      if (!isCurrent()) { meta.restarting = false; return; }
       send(id, { sdp: peer.localDescription });
-      armAnswerTimer();
+      armAnswerTimer(true);
     } catch (error) {
+      meta.restarting = false;
       console.warn("ICE再接続に失敗しました。", error);
       if (isCurrent()) removeViewer(id);
     } finally {
-      restarting = false;
+      meta.negotiating = false;
+    }
+  };
+  meta.requestRenegotiation = async () => {
+    if (!isCurrent()) return;
+    if (meta.restarting || meta.negotiating || peer.signalingState !== "stable") {
+      meta.renegotiateNeeded = true;
+      return;
+    }
+    meta.renegotiateNeeded = false;
+    meta.candidateCount = 0;
+    meta.negotiating = true;
+    try {
+      const offer = await peer.createOffer();
+      if (!isCurrent()) return;
+      offer.sdp = tuneSdp(offer.sdp);
+      await peer.setLocalDescription(offer);
+      if (!isCurrent()) return;
+      send(id, { sdp: peer.localDescription });
+      armAnswerTimer();
+    } catch (error) {
+      console.warn("再ネゴシエーションに失敗しました。", error);
+    } finally {
+      meta.negotiating = false;
+    }
+  };
+  meta.handleAnswer = () => {
+    if (!isCurrent()) return;
+    if (meta.restartNeeded) {
+      meta.restartNeeded = false;
+      restartIce();
+    } else if (meta.renegotiateNeeded) {
+      meta.renegotiateNeeded = false;
+      meta.requestRenegotiation();
     }
   };
   peer.onconnectionstatechange = () => {
-    if (session?.peers.get(id) !== peer) return;
+    if (!isCurrent()) return;
     if (peer.connectionState === "connected") {
-      iceRestarts = 0;
-      window.clearTimeout(disconnectTimer);
-      window.clearTimeout(answerTimer);
+      meta.iceRestarts = 0;
+      meta.candidateCount = 0;
+      meta.restarting = false;
+      window.clearTimeout(meta.disconnectTimer);
+      window.clearTimeout(meta.answerTimer);
+      meta.answerTimer = 0;
       clearBanner();
+      if (meta.renegotiateNeeded && peer.signalingState === "stable") {
+        meta.renegotiateNeeded = false;
+        meta.requestRenegotiation();
+      }
     }
     if (peer.connectionState === "closed") removeViewer(id);
     if (peer.connectionState === "disconnected") {
-      window.clearTimeout(disconnectTimer);
-      disconnectTimer = window.setTimeout(() => {
-        if (peer.connectionState === "disconnected") restartIce();
+      window.clearTimeout(meta.disconnectTimer);
+      meta.disconnectTimer = window.setTimeout(() => {
+        if (isCurrent() && peer.connectionState === "disconnected") restartIce();
       }, 8_000);
     }
     if (peer.connectionState === "failed") restartIce();
   };
 
   for (const track of stream.getTracks()) {
-    // 切替（ブラックアウト）中の参加者に旧画面を見せない。
-    const effective = session.blackout && track.kind === "video" && session.blackTrack
-      ? session.blackTrack : track;
-    const sender = peer.addTrack(effective, stream);
+    if (!isCurrent()) return;
+    const kind = track.kind;
+    // 切替中は旧画面・旧音声を載せない（映像=黒、音声=無音sender）。
+    // await中に切替が進んだ場合は、その時点のdesiredTrackを使う。
+    // 切替側の照合が先にsenderを作っていたら重複追加しない。
+    let sender = peer.getSenders().find((item) => senderKind(item) === kind);
+    if (!sender) {
+      const effective = desiredTrack(kind);
+      sender = effective
+        ? peer.addTrack(effective, session.switchTarget ?? stream)
+        : peer.addTransceiver(kind, { direction: "sendonly", streams: [session.switchTarget ?? stream] }).sender;
+      senderKinds.set(sender, kind);
+    }
     const profile = session.profile;
     const parameters = sender.getParameters();
     parameters.encodings = parameters.encodings?.length ? parameters.encodings : [{}];
-    if (track.kind === "video") {
+    if (kind === "video") {
       parameters.encodings[0].maxBitrate = profile.bitrate;
       parameters.encodings[0].maxFramerate = profile.fps;
       parameters.degradationPreference = profile.hint === "detail" ? "maintain-resolution" : "balanced";
@@ -574,23 +789,41 @@ async function addViewer(id) {
     try {
       await sender.setParameters(parameters);
     } catch (error) {
-      console.warn(`${track.kind}の配信設定を適用できませんでした。`, error);
+      console.warn(`${kind}の配信設定を適用できませんでした。`, error);
     }
-    if (session?.peers.get(id) !== peer) return;
+    if (!isCurrent()) return;
   }
+  meta.initializing = false;
+  // 初期化中に切替が完了/進行していた場合の不一致をoffer前に直す
+  // （停止済み黒トラックや旧音声のまま固まらせない）。
+  await reconcilePeerTracks(id, peer);
+  if (!isCurrent()) return;
 
-  const offer = await peer.createOffer();
-  if (!isCurrent()) return;
-  offer.sdp = tuneSdp(offer.sdp);
-  await peer.setLocalDescription(offer);
-  if (!isCurrent()) return;
-  send(id, { sdp: peer.localDescription });
-  armAnswerTimer(); // 初回offerにもanswer期限を付ける
+  meta.negotiating = true;
+  try {
+    const offer = await peer.createOffer();
+    if (!isCurrent()) return;
+    offer.sdp = tuneSdp(offer.sdp);
+    await peer.setLocalDescription(offer);
+    if (!isCurrent()) return;
+    send(id, { sdp: peer.localDescription });
+    armAnswerTimer(); // 初回offerにもanswer期限を付ける
+  } finally {
+    meta.negotiating = false;
+  }
 }
 
 function removeViewer(id) {
   if (!session) return;
   const peer = session.peers.get(id);
+  const meta = peer ? peerMeta.get(peer) : null;
+  if (meta) {
+    window.clearTimeout(meta.disconnectTimer);
+    window.clearTimeout(meta.answerTimer);
+    meta.restarting = false;
+    meta.renegotiateNeeded = false;
+    meta.restartNeeded = false;
+  }
   revokeViewer(id);
   peer?.close();
   session.peers.delete(id);
@@ -621,26 +854,16 @@ async function switchStream() {
   const ctx = blackCanvas.getContext("2d");
   ctx.fillStyle = "#000"; ctx.fillRect(0, 0, 640, 360);
   const blackTrack = blackCanvas.captureStream(5).getVideoTracks()[0];
-  const senderKinds = new Map();
-  for (const peer of session.peers.values()) {
-    for (const sender of peer.getSenders()) {
-      if (sender.track) senderKinds.set(sender, sender.track.kind);
-    }
-  }
-  const replaceAll = async (kind, track) => {
-    for (const [sender, senderKind] of senderKinds) {
-      if (senderKind === kind) {
-        try { await sender.replaceTrack(track); } catch (error) { console.warn("トラック差し替え失敗", error); }
-      }
-    }
-  };
   current.blackout = true;
   current.blackTrack = blackTrack;
+  current.switchTarget = null;
   for (const id of current.peers.keys()) sendControl(id, { t: "blackout", on: true });
-  await replaceAll("video", blackTrack);
-  await replaceAll("audio", null);
+  // 映像=黒・音声=無音へ。切替中に参加した閲覧者はaddViewer側で
+  // 同じdesiredTrackを使うため旧音声が漏れない。
   try {
-    const profile = session.profile;
+    await reconcileAllPeers(current);
+    if (session !== current) return;
+    const profile = current.profile;
     const next = await navigator.mediaDevices.getDisplayMedia({
       video: { frameRate: { ideal: profile.fps, max: profile.fps }, displaySurface: "monitor", cursor: "always" },
       audio: $("audio-input").checked
@@ -663,64 +886,61 @@ async function switchStream() {
     }
     stream = next;
     $("preview").srcObject = next;
-    await replaceAll("video", nextVideo ?? null);
-    await replaceAll("audio", next.getAudioTracks()[0] ?? null);
-    // 切り替え中に参加した閲覧者にも最新トラックを適用する。
-    // 音声senderが無かった場合は追加して再ネゴシエーションする。
-    for (const [viewerId, peer] of current.peers) {
-      let renegotiate = false;
-      for (const track of next.getTracks()) {
-        const sender = peer.getSenders().find((item) => item.track?.kind === track.kind)
-          ?? peer.getSenders().find((item) => !item.track && senderKinds.get(item) === track.kind);
-        if (sender) {
-          try { await sender.replaceTrack(track); } catch {}
-        } else {
-          peer.addTrack(track, next);
-          renegotiate = true;
-        }
-      }
-      if (renegotiate && session === current) {
-        try {
-          const offer = await peer.createOffer();
-          offer.sdp = tuneSdp(offer.sdp);
-          await peer.setLocalDescription(offer);
-          send(viewerId, { sdp: peer.localDescription });
-        } catch (error) {
-          console.warn("音声トラック追加の再接続に失敗しました。", error);
-        }
-      }
+    // 切替先を確定してから全peerを照合する。この後に参加した閲覧者も
+    // switchTargetのトラックで開始し、finallyの再照合で不一致を直す。
+    current.switchTarget = next;
+    const addedIds = await reconcileAllPeers(current);
+    for (const viewerId of addedIds) {
+      // 音声senderが無かった場合は追加済み。再ネゴシエーションする
+      // （ICE再起動中ならanswer後に繰り延べられる）。
+      const peer = current.peers.get(viewerId);
+      if (peer && session === current) peerMeta.get(peer)?.requestRenegotiation?.();
     }
     for (const track of oldStream.getTracks()) {
       track.removeEventListener("ended", onStreamEnded);
       track.stop();
     }
-    if (currentControlBlockReason() === "not-monitor" && session.grants.size) revokeAll();
+    if (session !== current) return;
+    if (currentControlBlockReason() === "not-monitor" && current.grants.size) revokeAll();
     updateControlChecklist();
     clearBanner();
   } catch (error) {
     if (session !== current) return;
     // キャンセル時は元の配信へ戻す（切替中に参加した閲覧者含む全員へ）
-    await replaceAll("video", oldStream.getVideoTracks()[0] ?? null);
-    await replaceAll("audio", oldStream.getAudioTracks()[0] ?? null);
-    for (const peer of current.peers.values()) {
-      for (const sender of peer.getSenders()) {
-        const kind = senderKinds.get(sender) ?? sender.track?.kind;
-        const track = kind === "video" ? oldStream.getVideoTracks()[0]
-          : kind === "audio" ? oldStream.getAudioTracks()[0] : null;
-        if (track && sender.track !== track) {
-          try { await sender.replaceTrack(track); } catch {}
-        }
-      }
+    current.switchTarget = oldStream;
+    const addedIds = await reconcileAllPeers(current);
+    for (const viewerId of addedIds) {
+      const peer = current.peers.get(viewerId);
+      if (peer && session === current) peerMeta.get(peer)?.requestRenegotiation?.();
     }
     if (error.name !== "NotAllowedError") {
       showBanner(`配信を切り替えられませんでした: ${error.message}`);
     }
   } finally {
-    blackTrack.stop();
+    if (session === current) {
+      // 適用ループ終了後・黒トラック停止前に参加した閲覧者も含め、
+      // 不一致を最後に再適用してからブラックアウトを解除する。
+      // この照合中に参加した閲覧者はswitchTargetで開始するため
+      // 停止済み黒トラックのまま固まらない。
+      if (!current.switchTarget) current.switchTarget = stream;
+      try {
+        const addedIds = await reconcileAllPeers(current);
+        for (const viewerId of addedIds) {
+          const peer = current.peers.get(viewerId);
+          if (peer && session === current) peerMeta.get(peer)?.requestRenegotiation?.();
+        }
+      } catch (error) {
+        console.warn("切替完了後のトラック照合に失敗しました。", error);
+      }
+    }
+    current.switchTarget = null;
     current.blackTrack = null;
     current.blackout = false;
+    blackTrack.stop();
     switching = false;
-    for (const id of session?.peers.keys() ?? []) sendControl(id, { t: "blackout", on: false });
+    if (session === current) {
+      for (const id of current.peers.keys()) sendControl(id, { t: "blackout", on: false });
+    }
     button.disabled = false;
   }
 }
@@ -795,7 +1015,7 @@ async function startInner() {
       events: null,
       pinConfigured: Boolean(pin),
       controlEnabled: false,
-      grants: new Set(),
+      grants: new Map(), // viewer -> scopes[]（H4権限分離）
       pendingRequests: new Set(),
       viewerInfo: new Map(),
       channels: new Map(),
@@ -803,6 +1023,8 @@ async function startInner() {
       sendQueues: new Map(),
       requestCooldownUntil: new Map(),
       blackout: false,
+      blackTrack: null,
+      switchTarget: null,
       agentHello: false,
       agentConnected: false,
       agentState: "none",

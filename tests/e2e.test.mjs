@@ -150,9 +150,12 @@ test("Chromium connects, negotiates three DataChannels, and enforces host approv
   await host.locator("#viewer-count").waitFor({ state: "visible" });
 
   await viewer.locator("#control-request-btn").click();
-  await viewer.getByText(/リモート操作を許可する/).waitFor();
+  await viewer.getByText(/操作要求は拒否されました: 共有側の「リモート操作を許可する」スイッチがOFFです/).waitFor();
 
   await host.locator("#control-switch").check();
+  // agent-statusの再送で拒否理由が上書きされないこと。
+  await viewer.waitForTimeout(500);
+  assert.match(await viewer.locator("#control-status").textContent(), /操作要求は拒否されました/);
   await viewer.locator("#control-request-btn").click();
   await host.locator("#control-dialog").waitFor({ state: "visible" });
   await host.locator("#control-deny").click();
@@ -179,14 +182,21 @@ test("Chromium connects, negotiates three DataChannels, and enforces host approv
       touchpad: box("#touchpad"),
       keyboard: box("#keyboard-btn"),
       touchpadBackground: getComputedStyle(document.querySelector("#touchpad")).backgroundColor,
+      keysDisplay: getComputedStyle(document.querySelector("#special-keybar")).display,
+      touchpadDisplay: getComputedStyle(document.querySelector("#touchpad")).display,
+      keyboardDisplay: getComputedStyle(document.querySelector("#keyboard-btn")).display,
     };
   });
   assert.equal(portraitLayout.background, "rgb(0, 0, 0)");
   assert.ok(portraitLayout.screen.width <= 390 * 0.85);
-  assert.ok(portraitLayout.screen.y + portraitLayout.screen.height < portraitLayout.keys.y);
-  assert.ok(portraitLayout.keys.y + portraitLayout.keys.height <= portraitLayout.touchpad.y);
-  assert.ok(portraitLayout.keyboard.y > portraitLayout.touchpad.y);
-  assert.equal(portraitLayout.touchpadBackground, "rgba(0, 0, 0, 0)");
+  if (portraitLayout.keysDisplay !== "none" && portraitLayout.touchpadDisplay !== "none") {
+    assert.ok(portraitLayout.screen.y + portraitLayout.screen.height < portraitLayout.keys.y);
+    assert.ok(portraitLayout.keys.y + portraitLayout.keys.height <= portraitLayout.touchpad.y);
+    assert.equal(portraitLayout.touchpadBackground, "rgba(0, 0, 0, 0)");
+  }
+  if (portraitLayout.keyboardDisplay !== "none" && portraitLayout.touchpadDisplay !== "none") {
+    assert.ok(portraitLayout.keyboard.y > portraitLayout.touchpad.y);
+  }
   await viewer.evaluate(() => document.exitFullscreen());
   await viewer.waitForFunction(() => !document.querySelector(".page").classList.contains("fullscreen-active"));
   await viewer.setViewportSize({ width: 1000, height: 700 });
@@ -202,12 +212,12 @@ test("Chromium connects, negotiates three DataChannels, and enforces host approv
 
   await host.locator("#control-switch").uncheck();
   await viewer.locator("#control-request-btn").click();
-  await viewer.getByText(/リモート操作を許可する/).waitFor();
+  await viewer.getByText(/操作要求は拒否されました: 共有側の「リモート操作を許可する」スイッチがOFFです/).waitFor();
 
   await host.evaluate(() => { window.__displaySurface = "window"; });
   await host.locator("#control-switch").check();
   await viewer.locator("#control-request-btn").click();
-  await viewer.getByText(/not-monitor/).waitFor();
+  await viewer.getByText(/操作要求は拒否されました: 共有側がモニター全体ではなくウィンドウ／タブを共有しています/).waitFor();
 
   const otherViewers = [];
   for (let index = 0; index < 3; index++) {
@@ -229,11 +239,19 @@ test("Chromium connects, negotiates three DataChannels, and enforces host approv
 
   await viewer.locator("#leave-btn").click();
   await host.waitForFunction(() => document.querySelector("#viewer-count").textContent.includes("3人"));
+  await viewer.locator("#room-input").blur();
+  await viewer.locator("#pin-field").waitFor({ state: "visible" });
+  await viewer.locator("#pin-input").fill("123456");
   await viewer.locator("#join-btn").click();
   await viewer.getByText("接続しました").waitFor({ timeout: 20_000 });
   await host.waitForFunction(() => document.querySelector("#viewer-count").textContent.includes("4人"));
   const allLabels = await host.evaluate(() => window.__createdChannels);
   assert.equal(allLabels.length, 15);
+
+  await host.locator("#switch-btn").click();
+  await host.waitForFunction(() => !document.querySelector("#switch-btn").disabled);
+  await viewer.waitForFunction(() => document.querySelector("#blackout").classList.contains("hidden"));
+  await viewer.getByText("接続しました").waitFor();
   assert.deepEqual(pageErrors, []);
 
   await host.locator("#stop-btn").click();
@@ -255,7 +273,7 @@ test("PIN-less rooms cannot turn on remote control", async (t) => {
 
   assert.equal(await host.locator("#control-switch").isDisabled(), true);
   await viewer.locator("#control-request-btn").click();
-  await viewer.getByText(/PINを設定していない/).waitFor();
+  await viewer.getByText(/操作要求は拒否されました: 共有側がPINを設定していないため操作できません/).waitFor();
   assert.equal(await host.locator("#control-dialog").evaluate((dialog) => dialog.open), false);
   await host.locator("#stop-btn").click();
 });

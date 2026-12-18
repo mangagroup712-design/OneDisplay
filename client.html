@@ -94,6 +94,13 @@
         <dialog id="control-dialog" class="control-dialog" aria-labelledby="control-dialog-title" aria-describedby="control-dialog-message">
           <h2 class="headline" id="control-dialog-title">リモート操作の要求</h2>
           <p id="control-dialog-message" class="lede"></p>
+          <fieldset class="control-scopes">
+            <legend>許可する操作</legend>
+            <label><input type="checkbox" id="scope-mouse" checked /> マウス（移動・クリック・ホイール）</label>
+            <label><input type="checkbox" id="scope-keyboard" checked /> キーボード（キー入力・テキスト）</label>
+            <label><input type="checkbox" id="scope-system" /> システムショートカット（Windowsキー・Alt+Tab等）</label>
+            <p class="lede">チェックを外した操作はエージェント側でも拒否されます。許可は30分で失効します。</p>
+          </fieldset>
           <div class="dialog-actions">
             <button class="primary" id="control-approve" type="button">この端末の操作を許可</button>
             <button class="secondary" id="control-deny" type="button">拒否</button>

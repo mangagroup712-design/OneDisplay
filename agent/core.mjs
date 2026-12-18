@@ -100,3 +100,35 @@ export function monitorAspectMatches(videoWidth, videoHeight, monitor, tolerance
   const monitorAspect = width / height;
   return Math.abs(videoAspect - monitorAspect) / monitorAspect <= tolerance;
 }
+
+// H4権限分離。未指定（旧ページ）は mouse+keyboard、systemは明示時のみ。
+export function parseGrantScopes(list) {
+  if (!Array.isArray(list) || list.length === 0) return { mouse: true, keyboard: true, system: false };
+  const g = { mouse: false, keyboard: false, system: false };
+  for (const name of list) {
+    if (name === "mouse") g.mouse = true;
+    else if (name === "keyboard") g.keyboard = true;
+    else if (name === "system") { g.system = true; g.keyboard = true; }
+  }
+  return g;
+}
+
+export function isSystemKey(code, activeKeys) {
+  if (["MetaLeft", "MetaRight", "ContextMenu"].includes(code)) return true;
+  const alt = activeKeys.has("AltLeft") || activeKeys.has("AltRight");
+  if (alt && ["Tab", "F4", "Escape"].includes(code)) return true;
+  const ctrl = activeKeys.has("ControlLeft") || activeKeys.has("ControlRight");
+  return ctrl && alt && code === "Delete";
+}
+
+// 解放系（up / key up）は権限外でも通し、押下残留を防ぐ。
+export function inputAllowedByScopes(grant, message, activeKeys) {
+  if (!grant || !message) return false;
+  if (message.t === "up" || (message.t === "key" && !message.down)) return true;
+  if (["move", "down", "wheel"].includes(message.t)) return grant.mouse === true;
+  if (message.t === "text") return grant.keyboard === true;
+  if (message.t === "key") {
+    return grant.keyboard === true && (!isSystemKey(message.code, activeKeys) || grant.system === true);
+  }
+  return false;
+}

@@ -1,4 +1,4 @@
-﻿param([string]$Code)
+﻿$Code = [Console]::In.ReadToEnd().Trim()
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing

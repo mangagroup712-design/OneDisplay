@@ -3,7 +3,7 @@
   "name": "onedisplay",
   "main": "worker.js",
   "compatibility_date": "2026-12-05",
-  "workers_dev": true,
+  "workers_dev": false,
   "routes": [
     {
       "pattern": "1display.max7.work",

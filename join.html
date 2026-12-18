@@ -15,7 +15,7 @@
         <a class="header-brand" href="/">OneDisplay</a>
         <nav class="header-nav" aria-label="メインメニュー">
           <a href="/client.html">共有</a>
-          <a href="/join.html">接続</a>
+          <a href="/join.html" aria-current="page">接続</a>
           <a href="/faq.html">FAQ</a>
         </nav>
       </header>
@@ -35,12 +35,12 @@
             </label>
             <label class="pin-field hidden" id="pin-field" for="pin-input">
               PIN
-              <input id="pin-input" type="password" inputmode="numeric" pattern="[0-9]*" minlength="6" maxlength="8" autocomplete="current-password" />
+              <input id="pin-input" type="password" inputmode="numeric" pattern="[0-9]*" minlength="6" maxlength="8" autocomplete="off" />
             </label>
             <button class="primary" id="join-btn" type="submit">接続</button>
           </form>
           <section id="viewer-panel" class="hidden file-card" aria-label="共有画面">
-            <div class="sr-only">
+            <div class="viewer-status">
               <strong id="status" role="status">接続しています…</strong>
               <span class="speed-label" id="stats"></span>
             </div>
@@ -54,10 +54,10 @@
             <div id="special-keybar" class="special-keybar hidden" aria-label="特殊キー">
               <button type="button" class="special-key" data-code="Escape" data-mode="tap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M9 9l6 6M15 9l-6 6"/></svg><span>Esc</span></button>
               <button type="button" class="special-key" data-code="Tab" data-mode="tap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h13M13 6l6 6-6 6M20 5v14"/></svg><span>Tab</span></button>
-              <button type="button" class="special-key" data-code="ControlLeft"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg><span>Ctrl</span></button>
-              <button type="button" class="special-key" data-code="AltLeft"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 6h6l4 12h4M5 18h4"/></svg><span>Alt</span></button>
-              <button type="button" class="special-key" data-code="MetaLeft"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg><span>Win</span></button>
-              <button type="button" class="special-key" data-code="ShiftLeft"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4l7 7h-4v9h-6v-9H5z"/></svg><span>Shift</span></button>
+              <button type="button" class="special-key" data-code="ControlLeft" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg><span>Ctrl</span></button>
+              <button type="button" class="special-key" data-code="AltLeft" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 6h6l4 12h4M5 18h4"/></svg><span>Alt</span></button>
+              <button type="button" class="special-key" data-code="MetaLeft" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg><span>Win</span></button>
+              <button type="button" class="special-key" data-code="ShiftLeft" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4l7 7h-4v9h-6v-9H5z"/></svg><span>Shift</span></button>
               <button type="button" class="special-key" data-code="ArrowLeft" data-mode="tap" aria-label="左矢印"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12H5M11 6l-6 6 6 6"/></svg></button>
               <button type="button" class="special-key" data-code="ArrowUp" data-mode="tap" aria-label="上矢印"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V5M6 11l6-6 6 6"/></svg></button>
               <button type="button" class="special-key" data-code="ArrowDown" data-mode="tap" aria-label="下矢印"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v15M6 13l6 6 6-6"/></svg></button>
@@ -70,7 +70,7 @@
               <span class="touchpad-center" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18M12 15v4"/></svg><span>TOUCHPAD</span></span>
             </div>
             <p id="agent-status" class="sr-only" role="status">操作用エージェントの状態を確認しています。</p>
-            <p id="control-status" class="sr-only" role="status"></p>
+            <p id="control-status" class="hint" role="status"></p>
             <div class="viewer-toolbar">
               <button class="primary hidden" id="control-request-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="5"/><path d="M12 7v3"/></svg><span>操作リクエスト</span></button>
               <button class="secondary hidden" id="keyboard-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h.01M17 14h.01M10 14h4"/></svg><span>キーボード</span></button>

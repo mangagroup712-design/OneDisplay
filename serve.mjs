@@ -7,7 +7,8 @@ import { handleSignal } from "./signal.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = __dirname;
-const rootPrefix = `${root}${path.sep}`;
+const rootReal = (() => { try { return fs.realpathSync(root); } catch { return root; } })();
+const rootPrefix = `${rootReal}${path.sep}`;
 const port = Number(process.env.PORT || 8080);
 const host = process.env.HOST || "0.0.0.0";
 const securityHeaders = {
@@ -29,17 +30,38 @@ const types = {
   ".txt": "text/plain; charset=utf-8",
 };
 
-function send(res, status, filePath) {
+function send(req, res, status, filePath) {
   const ext = path.extname(filePath).toLowerCase();
+  let real;
+  try {
+    real = fs.realpathSync(filePath);
+  } catch {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Not found");
+    return;
+  }
+  if (real !== rootReal && !real.startsWith(rootPrefix)) {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Not found");
+    return;
+  }
   res.writeHead(status, {
     "Content-Type": types[ext] || "application/octet-stream",
     "Cache-Control": "no-store",
   });
-  fs.createReadStream(filePath).pipe(res);
+  if (req.method === "HEAD") { res.end(); return; }
+  const stream = fs.createReadStream(real);
+  stream.on("error", () => res.destroy());
+  stream.pipe(res);
 }
 
 async function handleRequest(req, res) {
   for (const [name, value] of Object.entries(securityHeaders)) res.setHeader(name, value);
+  if (!["GET", "HEAD", "POST"].includes(req.method || "")) {
+    res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("Method not allowed");
+    return;
+  }
   if ((req.url || "").split("?")[0].startsWith("/api/")) {
     try {
       if (await handleSignal(req, res)) return;
@@ -63,7 +85,7 @@ async function handleRequest(req, res) {
     return;
   }
   const filePath = path.resolve(root, `.${urlPath}`);
-  if (filePath !== root && !filePath.startsWith(rootPrefix)) {
+  if (filePath !== root && !filePath.startsWith(`${root}${path.sep}`)) {
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("Not found");
     return;
@@ -77,18 +99,18 @@ async function handleRequest(req, res) {
     || (segments[0] === "js" && /\.js$/i.test(urlPath));
   const isRootAsset = ["/manifest.json", "/favicon.ico", "/404.png", "/sw.js"].includes(urlPath);
   if (!safeSegments || !(urlPath === "/" || isPage || isStaticAsset || isRootAsset)) {
-    send(res, 404, path.join(root, "404.html"));
+    send(req, res, 404, path.join(root, "404.html"));
     return;
   }
 
   const requestedPath = urlPath === "/" ? path.join(root, "index.html") : filePath;
   if (fs.existsSync(requestedPath) && fs.statSync(requestedPath).isFile()) {
-    send(res, 200, requestedPath);
+    send(req, res, 200, requestedPath);
     return;
   }
 
   const fallback = path.join(root, "404.html");
-  send(res, 404, fallback);
+  send(req, res, 404, fallback);
 }
 
 const certPath = process.env.TLS_CERT_PATH;
@@ -103,6 +125,9 @@ const server = tlsOptions
   ? https.createServer(tlsOptions, handleRequest)
   : http.createServer(handleRequest);
 
+server.requestTimeout = 30_000;
+server.headersTimeout = 10_000;
+server.maxConnections = 256;
 server.listen(port, host, () => {
   const protocol = tlsOptions ? "https" : "http";
   console.log(`OneDisplay local server: ${protocol}://localhost:${port}`);

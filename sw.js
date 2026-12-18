@@ -1,13 +1,11 @@
-const VERSION = "v32";
+const VERSION = "v33";
 const CACHE = `onedisplay-${VERSION}`;
 const SHELL = [
   "/", "/client.html", "/join.html", "/faq.html", "/404.html",
   "/css/main.css", "/js/client.js", "/js/join.js", "/js/faq.js", "/js/rtc.js", "/js/pwa.js", "/js/control.js",
-  "/manifest.json", "/favicon.ico",
+  "/manifest.json", "/favicon.ico", "/404.png",
 ];
-const RUNTIME_ORIGINS = [
-  "https://cdn.jsdelivr.net",
-];
+const RUNTIME_ORIGINS = [];
 
 // リダイレクト済みレスポンスは、ナビゲーションで返すと拒否されるので作り直す
 const clean = async (res) =>
@@ -34,7 +32,7 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil((async () => {
     const keys = await caches.keys();
-    await Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)));
+    await Promise.all(keys.filter((k) => k.startsWith("onedisplay-") && k !== CACHE).map((k) => caches.delete(k)));
     await self.clients.claim();
   })());
 });
@@ -43,7 +41,7 @@ async function networkFirst(request) {
   const cache = await caches.open(CACHE);
   try {
     const res = await fetch(request);
-    if (res.ok) cache.put(request, (await clean(res)).clone());
+    if (res.ok) await cache.put(request, (await clean(res)).clone());
     return res;
   } catch {
     return (

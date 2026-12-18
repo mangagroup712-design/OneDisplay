@@ -498,3 +498,17 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 #join-card { gap: .9rem; }
 #start-form { gap: .9rem; }
 #agent-form { gap: .9rem; }
+
+/* 監査修正: 入力16px（iOSズーム防止）・タッチ領域・コントラスト・状態表示 */
+.pin-field input, .setting-input { font-size: 16px; }
+.header-nav a { padding: .6rem .35rem; color: var(--moss); }
+.feature-grid strong { color: var(--moss); }
+.feature-grid span, .hint, .result-meta { color: color-mix(in srgb, var(--ink) 72%, transparent); }
+.site-footer { color: color-mix(in srgb, var(--ink) 68%, transparent); }
+.page.viewer-active .special-key { min-height: 3.4rem; }
+#control-status { margin: 0; }
+.viewer-status #status { font-size: .9rem; }
+@media (orientation: portrait) and (max-width: 640px) {
+  /* 操作許可後は特殊キー列と操作ボタンが重ならないよう、ボタンを隠す */
+  .page.viewer-active.fullscreen-active #viewer-panel.control-granted #control-request-btn { display: none; }
+}

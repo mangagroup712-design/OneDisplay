@@ -11,6 +11,8 @@ const profiles = {
 
 let stream = null;
 let session = null;
+let starting = false;
+let switching = false;
 
 function showBanner(message, kind = "error") {
   banner.textContent = message;
@@ -27,8 +29,12 @@ async function baseOrigin() {
   }
   try {
     const { ips } = await api("/api/info");
-    if (ips[0]) {
-      return `${location.protocol}//${ips[0]}${location.port ? `:${location.port}` : ""}`;
+    const ip = Array.isArray(ips) ? ips.find((v) => /^\d{1,3}(\.\d{1,3}){3}$/.test(v)
+      && v.split(".").every((part) => Number(part) <= 255)) : null;
+    if (ip) {
+      const url = new URL(location.origin);
+      url.hostname = ip;
+      return url.origin;
     }
   } catch (error) {
     console.warn("LANアドレスを取得できませんでした。", error);
@@ -37,7 +43,10 @@ async function baseOrigin() {
 }
 
 function updateCount() {
-  $("viewer-count").textContent = `視聴者: ${session?.peers.size ?? 0}人`;
+  const active = session
+    ? [...session.peers.values()].filter((peer) => !["failed", "closed"].includes(peer.connectionState)).length
+    : 0;
+  $("viewer-count").textContent = `視聴者: ${active}人`;
   updateViewerResolutions();
 }
 
@@ -95,7 +104,7 @@ function connectAgent() {
     if (index >= ports.length) {
       session.agentSocket = null;
       session.agentSocketOpen = false;
-      setAgentStatus("error", "未起動です。共有PCで npm run agent を実行してください（自動で再接続します）");
+        setAgentStatus("error", "未起動です。共有PCで OneDisplayAgent.exe を起動してください（自動で再接続します）");
       $("agent-pair-btn").classList.add("hidden");
       scheduleAgentReconnect();
       return;
@@ -107,19 +116,27 @@ function connectAgent() {
       opened = true;
       session.agentSocketOpen = true;
       session.agentPort = ports[index];
-      setAgentStatus("error", "ペアリングコードを入力してください");
-      $("agent-pair-btn").classList.remove("hidden");
+      session.agentHello = false;
+      setAgentStatus("error", "エージェントを確認しています…");
+      $("agent-pair-btn").classList.add("hidden");
     };
     socket.onmessage = (event) => {
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
       if (message.t === "hello") {
+        session.agentHello = true;
         session.agentKind = message.kind === "exe" ? "exe版" : message.kind === "node" ? "Node版" : "";
+        if (!session.agentPaired) {
+          setAgentStatus("error", "ペアリングコードを入力してください");
+          $("agent-pair-btn").classList.remove("hidden");
+        }
         updateControlUi();
       } else if (message.t === "pair-failed") {
-        showBanner(message.reason === "rotated"
-          ? "ペアリングに5回失敗したため、エージェントが新しいコードを表示しました。新しいコードを入力してください。"
-          : `ペアリングコードが違います（あと${message.remaining ?? "?"}回失敗するとコードが再発行されます）。`);
+        showBanner(message.reason === "locked"
+          ? "ペアリングの試行回数が上限に達しました。しばらく待ってから、エージェント画面の新しいコードを入力してください。"
+          : message.reason === "rotated"
+            ? "ペアリングに失敗したため、エージェントが新しいコードを表示しました。新しいコードを入力してください。"
+            : "ペアリングコードが違います。エージェント画面のコードを確認してください。");
       } else if (message.t === "paired" && typeof message.token === "string") {
         session.agentPaired = true;
         session.agentToken = message.token;
@@ -147,7 +164,9 @@ function connectAgent() {
       session.agentSocket = null;
       session.agentSocketOpen = false;
       session.agentPaired = false;
+      session.agentHello = false;
       session.agentToken = "";
+      $("agent-pair-btn").classList.add("hidden");
       setAgentStatus("error", "接続が切断されました（自動で再接続します）");
       scheduleAgentReconnect();
     };
@@ -182,7 +201,7 @@ function updateControlChecklist() {
       ? "エージェント接続: OK / トレイの「リモート操作を許可」: 未許可"
       : session.agentSocketOpen
         ? `エージェント接続: OK${session.agentKind ? `（${session.agentKind}）` : ""} / ペアリング: 未完了（表示中のコードがこのエージェントのものか確認）`
-        : "エージェント接続: 未接続（npm run agent）";
+        : "エージェント接続: 未接続（OneDisplayAgent.exeを起動）";
   const items = [
     [session.pinConfigured, "PIN設定"],
     [surface === "monitor", surface === "monitor" ? "モニター全体を共有中" : "モニター全体の共有（ウィンドウ/タブ共有では操作不可）"],
@@ -204,6 +223,7 @@ function broadcastAgentStatus() {
   for (const id of session.peers.keys()) sendControl(id, {
     t: "agent-status",
     state: ready ? "connected" : "error",
+    reason: ready ? "ready" : !session.controlEnabled ? "control-off" : "agent-off",
     detail: ready ? "操作用エージェントに接続済み"
       : !session.controlEnabled ? "共有側の「リモート操作を許可する」がOFFです"
       : "共有側のエージェント許可がOFFです",
@@ -271,6 +291,8 @@ function revokeAll() {
 }
 
 function handleControlRequest(id) {
+  const now = Date.now();
+  if (session.requestCooldownUntil?.get(id) > now) return;
   const reason = currentControlBlockReason();
   if (reason) {
     denyControl(id, reason);
@@ -285,6 +307,7 @@ function handleControlRequest(id) {
   $("control-dialog-message").textContent = `閲覧端末「${id}」から操作要求が届きました。相手と共有対象を確認してください。`
     + (session.agentConnected ? "" : "（エージェント未準備のため、承認してもペアリングとトレイ許可が済むまで操作は始まりません）");
   $("control-dialog").showModal();
+  $("control-deny").focus();
 }
 
 function approveControlRequest(approved) {
@@ -295,6 +318,7 @@ function approveControlRequest(approved) {
   if (!session || !id) return;
   session.pendingRequests.delete(id);
   if (!approved) {
+    session.requestCooldownUntil.set(id, Date.now() + 10_000);
     denyControl(id, "user-denied");
     return;
   }
@@ -312,7 +336,7 @@ function approveControlRequest(approved) {
 
 function receiveControlMessage(id, channelName, raw) {
   if (!session) return;
-  if (channelName === "input-fast" || channelName === "input-reliable") {
+  {
     const state = session.viewerInfo.get(id);
     if (!state) return;
     if (!acceptMessageRate(state.limits, channelName)) return;
@@ -323,7 +347,7 @@ function receiveControlMessage(id, channelName, raw) {
   if (!peerState) return;
   if (channelName === "input-fast" || channelName === "input-reliable") {
     if (channelName === "input-fast" && !acceptSequence(peerState, message.seq)) return;
-    if (!session.grants.has(id) || !session.agentConnected) return;
+    if (session.blackout || !session.grants.has(id) || !session.agentConnected) return;
     sendAgent({ t: "input", viewer: id, m: message });
     return;
   }
@@ -342,25 +366,37 @@ function receiveControlMessage(id, channelName, raw) {
 }
 
 function send(to, data) {
-  if (!session) return;
-  api("/api/signal", {
-    room: session.room,
-    id: "host",
-    token: session.token,
-    to,
-    data,
-  }).catch((error) => {
-    console.warn("接続情報を送信できませんでした。", error);
-    if (session) showBanner("閲覧端末への接続情報の送信に失敗しました。再接続してください。");
+  const current = session;
+  if (!current) return;
+  const queue = current.sendQueues.get(to) ?? Promise.resolve();
+  const task = queue.then(async () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await api("/api/signal", {
+          room: current.room, id: "host", token: current.token, to, data,
+        });
+        return;
+      } catch (error) {
+        if (attempt === 2 || session !== current) {
+          console.warn("接続情報を送信できませんでした。", error);
+          if (session === current) showBanner("閲覧端末への接続情報の送信に失敗しました。再接続してください。");
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+      }
+    }
   });
+  current.sendQueues.set(to, task.catch(() => {}));
 }
 
 function connectEvents() {
   const { room, token } = session;
   const events = new EventSource(`/api/events?room=${encodeURIComponent(room)}&id=host&token=${encodeURIComponent(token)}`);
   session.events = events;
+  events.onopen = () => { if (session?.events === events) clearBanner(); };
   events.onmessage = async (event) => {
-    const message = JSON.parse(event.data);
+    let message;
+    try { message = JSON.parse(event.data); } catch { return; }
     if (message.type === "viewer") {
       try {
         await addViewer(message.id);
@@ -372,7 +408,7 @@ function connectEvents() {
       removeViewer(message.id);
     } else if (message.type === "signal") {
       const peer = session?.peers.get(message.from);
-      if (peer) await receiveSignal(message.from, peer, message.data);
+      if (peer) queueSignal(message.from, peer, message.data);
     }
   };
   events.onerror = () => {
@@ -380,19 +416,34 @@ function connectEvents() {
   };
 }
 
+function queueSignal(id, peer, data) {
+  const current = session;
+  if (!current) return;
+  const queue = current.signalQueues.get(id) ?? Promise.resolve();
+  current.signalQueues.set(id, queue.then(() => receiveSignal(id, peer, data)).catch(() => {}));
+}
+
 async function receiveSignal(id, peer, data) {
+  if (!session || session.peers.get(id) !== peer) return;
   try {
     if (data.sdp) {
+      if (data.sdp.type !== "answer") return;
       await peer.setRemoteDescription(data.sdp);
       const pending = session.pendingCandidates.get(id) ?? [];
       session.pendingCandidates.delete(id);
-      for (const candidate of pending) await peer.addIceCandidate(candidate);
-      if (data.sdp.type === "answer") {
-        clearBanner();
+      for (const candidate of pending) {
+        try { await peer.addIceCandidate(candidate); } catch {}
       }
+      clearBanner();
     } else if (data.candidate) {
       if (peer.remoteDescription) await peer.addIceCandidate(data.candidate);
-      else session.pendingCandidates.set(id, [...(session.pendingCandidates.get(id) ?? []), data.candidate]);
+      else {
+        const pending = session.pendingCandidates.get(id) ?? [];
+        if (pending.length < 100) {
+          pending.push(data.candidate);
+          session.pendingCandidates.set(id, pending);
+        }
+      }
     }
   } catch (error) {
     console.warn("WebRTC接続情報を適用できませんでした。", error);
@@ -420,22 +471,44 @@ async function addViewer(id) {
     if (event.candidate) send(id, { candidate: event.candidate });
   };
   let iceRestarts = 0;
-  peer.onconnectionstatechange = async () => {
-    if (peer.connectionState === "connected") { iceRestarts = 0; clearBanner(); }
-    if (peer.connectionState === "closed") removeViewer(id);
-    if (peer.connectionState === "failed" && session?.peers.get(id) === peer) {
-      if (iceRestarts >= 3) { removeViewer(id); return; }
-      iceRestarts += 1;
-      try {
-        const offer = await peer.createOffer({ iceRestart: true });
-        offer.sdp = tuneSdp(offer.sdp);
-        await peer.setLocalDescription(offer);
-        send(id, { sdp: peer.localDescription });
-      } catch (error) {
-        console.warn("ICE再接続に失敗しました。", error);
-        removeViewer(id);
-      }
+  let disconnectTimer = 0;
+  let answerTimer = 0;
+  const restartIce = async () => {
+    if (session?.peers.get(id) !== peer) return;
+    if (iceRestarts >= 3) { removeViewer(id); return; }
+    iceRestarts += 1;
+    try {
+      const offer = await peer.createOffer({ iceRestart: true });
+      if (session?.peers.get(id) !== peer) return;
+      offer.sdp = tuneSdp(offer.sdp);
+      await peer.setLocalDescription(offer);
+      if (session?.peers.get(id) !== peer) return;
+      send(id, { sdp: peer.localDescription });
+      window.clearTimeout(answerTimer);
+      answerTimer = window.setTimeout(() => {
+        if (session?.peers.get(id) === peer && peer.connectionState !== "connected") restartIce();
+      }, 15_000);
+    } catch (error) {
+      console.warn("ICE再接続に失敗しました。", error);
+      if (session?.peers.get(id) === peer) removeViewer(id);
     }
+  };
+  peer.onconnectionstatechange = () => {
+    if (session?.peers.get(id) !== peer) return;
+    if (peer.connectionState === "connected") {
+      iceRestarts = 0;
+      window.clearTimeout(disconnectTimer);
+      window.clearTimeout(answerTimer);
+      clearBanner();
+    }
+    if (peer.connectionState === "closed") removeViewer(id);
+    if (peer.connectionState === "disconnected") {
+      window.clearTimeout(disconnectTimer);
+      disconnectTimer = window.setTimeout(() => {
+        if (peer.connectionState === "disconnected") restartIce();
+      }, 8_000);
+    }
+    if (peer.connectionState === "failed") restartIce();
   };
 
   for (const track of stream.getTracks()) {
@@ -457,30 +530,38 @@ async function addViewer(id) {
     } catch (error) {
       console.warn(`${track.kind}の配信設定を適用できませんでした。`, error);
     }
+    if (session?.peers.get(id) !== peer) return;
   }
 
   const offer = await peer.createOffer();
+  if (session?.peers.get(id) !== peer) return;
   offer.sdp = tuneSdp(offer.sdp);
   await peer.setLocalDescription(offer);
+  if (session?.peers.get(id) !== peer) return;
   send(id, { sdp: peer.localDescription });
 }
 
 function removeViewer(id) {
-  const peer = session?.peers.get(id);
-  if (!peer) return;
+  if (!session) return;
+  const peer = session.peers.get(id);
   revokeViewer(id);
-  peer.close();
+  peer?.close();
   session.peers.delete(id);
   session.channels.delete(id);
   session.viewerInfo.delete(id);
   session.pendingCandidates.delete(id);
+  session.signalQueues.delete(id);
+  session.sendQueues.delete(id);
+  session.requestCooldownUntil.delete(id);
   updateCount();
 }
 
 function onStreamEnded() { stop(); }
 
 async function switchStream() {
-  if (!session || !stream) return;
+  if (!session || !stream || switching) return;
+  switching = true;
+  const current = session;
   const button = $("switch-btn");
   button.disabled = true;
   const oldStream = stream;
@@ -502,7 +583,8 @@ async function switchStream() {
       }
     }
   };
-  for (const id of session.peers.keys()) sendControl(id, { t: "blackout", on: true });
+  current.blackout = true;
+  for (const id of current.peers.keys()) sendControl(id, { t: "blackout", on: true });
   await replaceAll("video", blackTrack);
   await replaceAll("audio", null);
   try {
@@ -514,6 +596,11 @@ async function switchStream() {
       systemAudio: "include",
       surfaceSwitching: "include",
     });
+    if (session !== current) {
+      // 切り替え中に共有が停止された。取得した画面を残さない。
+      next.getTracks().forEach((track) => track.stop());
+      return;
+    }
     const nextVideo = next.getVideoTracks()[0];
     if (nextVideo) {
       nextVideo.contentHint = profile.hint;
@@ -526,6 +613,31 @@ async function switchStream() {
     $("preview").srcObject = next;
     await replaceAll("video", nextVideo ?? null);
     await replaceAll("audio", next.getAudioTracks()[0] ?? null);
+    // 切り替え中に参加した閲覧者にも最新トラックを適用する。
+    // 音声senderが無かった場合は追加して再ネゴシエーションする。
+    for (const [viewerId, peer] of current.peers) {
+      let renegotiate = false;
+      for (const track of next.getTracks()) {
+        const sender = peer.getSenders().find((item) => item.track?.kind === track.kind)
+          ?? peer.getSenders().find((item) => !item.track && senderKinds.get(item) === track.kind);
+        if (sender) {
+          try { await sender.replaceTrack(track); } catch {}
+        } else {
+          peer.addTrack(track, next);
+          renegotiate = true;
+        }
+      }
+      if (renegotiate && session === current) {
+        try {
+          const offer = await peer.createOffer();
+          offer.sdp = tuneSdp(offer.sdp);
+          await peer.setLocalDescription(offer);
+          send(viewerId, { sdp: peer.localDescription });
+        } catch (error) {
+          console.warn("音声トラック追加の再接続に失敗しました。", error);
+        }
+      }
+    }
     for (const track of oldStream.getTracks()) {
       track.removeEventListener("ended", onStreamEnded);
       track.stop();
@@ -534,6 +646,7 @@ async function switchStream() {
     updateControlChecklist();
     clearBanner();
   } catch (error) {
+    if (session !== current) return;
     // キャンセル時は元の配信へ戻す
     await replaceAll("video", oldStream.getVideoTracks()[0] ?? null);
     await replaceAll("audio", oldStream.getAudioTracks()[0] ?? null);
@@ -542,12 +655,24 @@ async function switchStream() {
     }
   } finally {
     blackTrack.stop();
+    current.blackout = false;
+    switching = false;
     for (const id of session?.peers.keys() ?? []) sendControl(id, { t: "blackout", on: false });
     button.disabled = false;
   }
 }
 
 async function start() {
+  if (starting || session) return;
+  starting = true;
+  try {
+    await startInner();
+  } finally {
+    starting = false;
+  }
+}
+
+async function startInner() {
   if (!navigator.mediaDevices?.getDisplayMedia) {
     showBanner("このブラウザーは画面共有に対応していません。パソコンの最新ブラウザーをお試しください。");
     return;
@@ -611,6 +736,11 @@ async function start() {
       pendingRequests: new Set(),
       viewerInfo: new Map(),
       channels: new Map(),
+      signalQueues: new Map(),
+      sendQueues: new Map(),
+      requestCooldownUntil: new Map(),
+      blackout: false,
+      agentHello: false,
       agentConnected: false,
       agentState: "none",
       agentSocket: null,
@@ -641,6 +771,7 @@ async function start() {
     $("setup-card").classList.add("hidden");
     $("transfer-panel").classList.remove("hidden");
     updateCount();
+    $("pin-input").value = "";
     connectEvents();
     if (new URL(url).protocol !== "https:") {
       showBanner("閲覧端末で映像を見るには信頼済みHTTPS接続が必要です。TLS_CERT_PATHとTLS_KEY_PATHを設定して起動してください。", "ok");
@@ -679,6 +810,8 @@ function stop() {
   $("transfer-panel").classList.add("hidden");
   $("setup-card").classList.remove("hidden");
   $("start-btn").disabled = false;
+  $("pin-input").value = "";
+  $("agent-code-input").value = "";
   $("control-switch").checked = false;
   $("control-switch").disabled = true;
   $("control-hint").textContent = "操作許可にはPINが必要です。";
@@ -721,6 +854,7 @@ $("agent-form").addEventListener("submit", (event) => {
     showBanner("ペアリングコードは6桁で入力してください。");
     return;
   }
+  $("agent-code-input").value = "";
   if (!sendPairRequest(code)) {
     showBanner("エージェントに接続できません。エージェントを起動してください。");
     return;

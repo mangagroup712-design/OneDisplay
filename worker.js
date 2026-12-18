@@ -4,6 +4,7 @@ const securityHeaders = {
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
 };
 const encoder = new TextEncoder();
 const roomPattern = /^\d{6}$/;
@@ -77,27 +78,48 @@ async function digest(value) {
   return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function equalSecret(a, b) {
-  const [left, right] = await Promise.all([digest(a), digest(b)]);
-  let difference = 0;
-  for (let i = 0; i < left.length; i++) difference |= left.charCodeAt(i) ^ right.charCodeAt(i);
-  return difference === 0;
-}
-
-function validSignal(data) {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+// 許可フィールドだけを抽出して返す（余分なフィールドを持ち込ませない）。
+function sanitizeSignal(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
   if (typeof data.sdp === "object" && data.sdp !== null) {
-    return ["offer", "answer"].includes(data.sdp.type)
-      && typeof data.sdp.sdp === "string"
-      && data.sdp.sdp.length <= 100_000
-      && !("candidate" in data);
+    if (!["offer", "answer"].includes(data.sdp.type)
+      || typeof data.sdp.sdp !== "string"
+      || data.sdp.sdp.length > 65_536
+      || "candidate" in data) return null;
+    return { sdp: { type: data.sdp.type, sdp: data.sdp.sdp } };
   }
   if (typeof data.candidate === "object" && data.candidate !== null) {
-    return typeof data.candidate.candidate === "string"
-      && data.candidate.candidate.length <= 4096
-      && !("sdp" in data);
+    const c = data.candidate;
+    if (typeof c.candidate !== "string" || c.candidate.length > 4096 || "sdp" in data) return null;
+    const clean = { candidate: c.candidate };
+    if (typeof c.sdpMid === "string" && c.sdpMid.length <= 64) clean.sdpMid = c.sdpMid;
+    if (Number.isInteger(c.sdpMLineIndex) && c.sdpMLineIndex >= 0 && c.sdpMLineIndex < 64) {
+      clean.sdpMLineIndex = c.sdpMLineIndex;
+    }
+    if (typeof c.usernameFragment === "string" && c.usernameFragment.length <= 256) {
+      clean.usernameFragment = c.usernameFragment;
+    }
+    return { candidate: clean };
   }
-  return false;
+  return null;
+}
+
+async function pinDigest(salt, pin) {
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(String(pin)), "PBKDF2", false, ["deriveBits"],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: new TextEncoder().encode(salt), iterations: 100_000 },
+    key, 256,
+  );
+  return Array.from(new Uint8Array(bits), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function secretEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let difference = 0;
+  for (let i = 0; i < a.length; i++) difference |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return difference === 0;
 }
 
 function sseHeaders() {
@@ -116,13 +138,26 @@ export class Room {
   constructor(state) {
     this.state = state;
     this.connections = new Map();
+    this.signalRates = new Map();
+    this.opQueue = Promise.resolve();
     this.ready = state.blockConcurrencyWhile(async () => {
       this.room = await state.storage.get("room") || null;
     });
   }
 
+  // 部屋オブジェクト全体の読み書きが並行して競合しないよう直列化する。
+  runExclusive(fn) {
+    const run = this.opQueue.then(fn, fn);
+    this.opQueue = run.then(() => {}, () => {});
+    return run;
+  }
+
   async fetch(request) {
     await this.ready;
+    return this.runExclusive(() => this.dispatch(request));
+  }
+
+  async dispatch(request) {
     const url = new URL(request.url);
     try {
       if (url.pathname === "/api/host" && request.method === "POST") {
@@ -165,22 +200,27 @@ export class Room {
 
   async createRoom(request) {
     const body = await readJson(request);
-    const code = String(body.room || "");
-    const pin = String(body.pin || "");
+    const code = typeof body.room === "string" ? body.room : "";
+    const pin = typeof body.pin === "string" ? body.pin : body.pin == null ? "" : null;
+    if (pin === null) return json(400, { error: "PINは6〜8桁の数字にしてください" });
     if (!roomPattern.test(code)) return json(400, { error: "invalid room" });
     if (pin && !/^\d{6,8}$/.test(pin)) return json(400, { error: "PINは6〜8桁の数字にしてください" });
     if (await this.getRoom()) return json(409, { error: "room already exists" });
 
     const token = randomHex(16);
     const pinSalt = pin ? randomHex(16) : "";
+    const now = Date.now();
     const room = {
-      hostToken: token,
+      code,
+      hostTokenHash: await digest(token),
       pinSalt,
-      pinHash: pin ? await digest(`${pinSalt}:${pin}`) : "",
+      pinHash: pin ? await pinDigest(pinSalt, pin) : "",
       hostQueue: [],
-      hostExpiresAt: Date.now() + 30_000,
+      hostExpiresAt: now + 30_000,
+      expiresAt: now + 24 * 60 * 60 * 1000,
       viewers: [],
       pinFailures: {},
+      pinFailureTotal: { count: 0, until: 0 },
     };
     await this.saveRoom(room);
     await this.scheduleAlarm(room);
@@ -193,30 +233,47 @@ export class Room {
     if (!room) return json(404, { error: "部屋が見つかりません" });
 
     const ip = request.headers.get("x-client-ip") || "unknown";
-    const ipKey = await digest(ip);
+    const ipKey = await digest(`${room.code || ""}:${ip}`);
     const now = Date.now();
+    room.pinFailures ??= {};
+    room.pinFailureTotal ??= { count: 0, until: 0 };
     for (const [key, failure] of Object.entries(room.pinFailures)) {
       if (failure.until <= now) delete room.pinFailures[key];
     }
     const failure = room.pinFailures[ipKey];
-    if (failure && failure.until > now && failure.count >= 5) {
+    if ((failure && failure.until > now && failure.count >= 5)
+      || (room.pinFailureTotal.until > now && room.pinFailureTotal.count >= 30)) {
       return json(429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" });
     }
-    if (room.pinHash && !(await equalSecret(room.pinHash, await digest(`${room.pinSalt}:${String(body.pin || "")}`)))) {
+    const pin = typeof body.pin === "string" ? body.pin : "";
+    if (room.pinHash && !secretEqual(room.pinHash, await pinDigest(room.pinSalt, pin))) {
       const current = room.pinFailures[ipKey];
       if (!current || current.until <= now) room.pinFailures[ipKey] = { count: 1, until: now + 60_000 };
       else current.count++;
+      if (room.pinFailureTotal.until <= now) room.pinFailureTotal = { count: 1, until: now + 600_000 };
+      else room.pinFailureTotal.count++;
+      const keys = Object.keys(room.pinFailures);
+      if (keys.length > 128) {
+        keys.sort((a, b) => room.pinFailures[a].until - room.pinFailures[b].until);
+        for (const key of keys.slice(0, keys.length - 128)) delete room.pinFailures[key];
+      }
       await this.saveRoom(room);
       return json(403, { error: "PINが違います" });
     }
 
     delete room.pinFailures[ipKey];
     if (room.viewers.length >= 4) return json(409, { error: "同時視聴は4台までです" });
-    const viewer = { id: randomHex(6), token: randomHex(16), queue: [], disconnectedAt: null };
+    const viewerToken = randomHex(16);
+    // SSEへ接続しないまま枠を占有し続けないよう、接続期限を最初から付ける。
+    const viewer = {
+      id: randomHex(6), tokenHash: await digest(viewerToken), queue: [],
+      disconnectedAt: now + 30_000,
+    };
     room.viewers.push(viewer);
     await this.saveRoom(room);
-    await this.send(room, "host", { type: "viewer", id: viewer.id });
-    return json(200, { id: viewer.id, token: viewer.token });
+    await this.scheduleAlarm(room);
+    try { await this.send(room, "host", { type: "viewer", id: viewer.id }); } catch {}
+    return json(200, { id: viewer.id, token: viewerToken });
   }
 
   async events(request, url) {
@@ -225,8 +282,8 @@ export class Room {
     const token = url.searchParams.get("token") || "";
     const isHost = id === "host";
     const viewer = isHost ? null : room?.viewers.find((entry) => entry.id === id);
-    const peerToken = isHost ? room?.hostToken : viewer?.token;
-    if (!room || !peerToken || !(await equalSecret(peerToken, token))) {
+    const peerTokenHash = isHost ? room?.hostTokenHash : viewer?.tokenHash;
+    if (!room || !peerTokenHash || !secretEqual(peerTokenHash, await digest(token))) {
       return json(404, { error: "invalid" });
     }
 
@@ -237,8 +294,6 @@ export class Room {
 
     const key = isHost ? "host" : id;
     const connectionId = randomHex(8);
-    const initialQueue = isHost ? room.hostQueue.splice(0) : viewer.queue.splice(0);
-    await this.saveRoom(room);
     let finishStream;
     const streamFinished = new Promise((resolve) => {
       finishStream = resolve;
@@ -254,8 +309,7 @@ export class Room {
         const connection = { id: connectionId, controller, heartbeat: null, finish: finishStream };
         this.connections.set(key, connection);
         controller.enqueue(encoder.encode("retry: 1000\n\n"));
-        for (const message of initialQueue) controller.enqueue(eventFrame(message));
-        void this.flushQueued(key, connectionId).catch((error) => {
+        void this.runExclusive(() => this.flushQueued(key, connectionId)).catch((error) => {
           console.error("Could not flush queued signaling messages:", error);
         });
         connection.heartbeat = setInterval(() => {
@@ -265,9 +319,12 @@ export class Room {
         }, 15_000);
         return streamFinished;
       },
+      pull: () => {
+        void this.runExclusive(() => this.flushQueued(key, connectionId)).catch(() => {});
+      },
       cancel: () => {
         finishStream();
-        void this.disconnect(key, connectionId).catch((error) => {
+        void this.runExclusive(() => this.disconnect(key, connectionId)).catch((error) => {
           console.error("Could not record a disconnected signaling peer:", error);
         });
       },
@@ -299,15 +356,23 @@ export class Room {
     const viewer = key === "host" ? null : room.viewers.find((entry) => entry.id === key);
     const queue = key === "host" ? room.hostQueue : viewer?.queue;
     if (!queue?.length) return;
-    const messages = queue.splice(0);
-    await this.saveRoom(room);
     const connection = this.connections.get(key);
     if (connection?.id !== connectionId) return;
-    for (const message of messages) connection.controller.enqueue(eventFrame(message));
+    // enqueue成功を確認してから消す。接続が差し替わっていたら残りは保持する。
+    while (queue.length) {
+      if (this.connections.get(key)?.id !== connectionId) break;
+      try {
+        connection.controller.enqueue(eventFrame(queue[0]));
+      } catch {
+        break;
+      }
+      queue.shift();
+    }
+    await this.saveRoom(room);
   }
 
   async scheduleAlarm(room) {
-    const deadlines = [room.hostExpiresAt, ...room.viewers.map((viewer) => viewer.disconnectedAt)]
+    const deadlines = [room.hostExpiresAt, room.expiresAt, ...room.viewers.map((viewer) => viewer.disconnectedAt)]
       .filter((deadline) => Number.isFinite(deadline));
     if (deadlines.length) await this.state.storage.setAlarm(Math.min(...deadlines));
     else await this.state.storage.deleteAlarm();
@@ -315,9 +380,17 @@ export class Room {
 
   async alarm() {
     await this.ready;
+    return this.runExclusive(() => this.handleAlarm());
+  }
+
+  async handleAlarm() {
     const room = await this.getRoom();
     if (!room) return;
     const now = Date.now();
+    if (room.expiresAt && room.expiresAt <= now) {
+      await this.endRoom();
+      return;
+    }
     if (room.hostExpiresAt && room.hostExpiresAt <= now && !this.connections.has("host")) {
       await this.endRoom();
       return;
@@ -329,7 +402,7 @@ export class Room {
       const expiredIds = new Set(expired.map((viewer) => viewer.id));
       room.viewers = room.viewers.filter((viewer) => !expiredIds.has(viewer.id));
       for (const viewer of expired) {
-        await this.send(room, "host", { type: "leave", id: viewer.id });
+        try { await this.send(room, "host", { type: "leave", id: viewer.id }); } catch {}
       }
       await this.saveRoom(room);
     }
@@ -347,15 +420,15 @@ export class Room {
         this.connections.delete(key);
       }
     }
-    if (key === "host") {
-      if (room.hostQueue.length >= 256) throw apiError(429, "too many queued messages");
-      room.hostQueue.push(message);
-    } else {
-      const viewer = room.viewers.find((entry) => entry.id === key);
-      if (!viewer) return;
-      if (viewer.queue.length >= 256) throw apiError(429, "too many queued messages");
-      viewer.queue.push(message);
+    const queue = key === "host"
+      ? room.hostQueue
+      : room.viewers.find((entry) => entry.id === key)?.queue;
+    if (!queue) throw apiError(404, "宛先が見つかりません");
+    const bytes = queue.reduce((sum, item) => sum + JSON.stringify(item).length, 0);
+    if (queue.length >= 128 || bytes > 512_000) {
+      throw apiError(429, "too many queued messages");
     }
+    queue.push(message);
     await this.saveRoom(room);
   }
 
@@ -365,15 +438,29 @@ export class Room {
     if (!room) return json(404, { error: "no room" });
     const isHost = body.id === "host";
     const viewer = isHost ? null : room.viewers.find((entry) => entry.id === body.id);
-    const token = isHost ? room.hostToken : viewer?.token;
-    if (!token || !(await equalSecret(token, String(body.token || "")))) {
+    const tokenHash = isHost ? room.hostTokenHash : viewer?.tokenHash;
+    const provided = typeof body.token === "string" ? body.token : "";
+    if (!tokenHash || !secretEqual(tokenHash, await digest(provided))) {
       return json(403, { error: "forbidden" });
     }
-    if (!validSignal(body.data)) return json(400, { error: "invalid signal" });
+    const data = sanitizeSignal(body.data);
+    if (!data) return json(400, { error: "invalid signal" });
+    // offerは共有側、answerは閲覧側のみ（glare・重複answer対策）。
+    if (data.sdp && data.sdp.type !== (isHost ? "offer" : "answer")) {
+      return json(400, { error: "invalid signal direction" });
+    }
+    const rateKey = isHost ? "host" : body.id;
+    const now = Date.now();
+    const rate = this.signalRates.get(rateKey);
+    if (!rate || rate.until <= now) this.signalRates.set(rateKey, { count: 1, until: now + 60_000 });
+    else if (++rate.count > 600) return json(429, { error: "送信回数が多すぎます" });
     if (isHost) {
-      if (typeof body.to === "string") await this.send(room, body.to, { type: "signal", data: body.data });
+      if (typeof body.to !== "string" || !room.viewers.some((entry) => entry.id === body.to)) {
+        return json(404, { error: "宛先が見つかりません" });
+      }
+      await this.send(room, body.to, { type: "signal", data });
     } else {
-      await this.send(room, "host", { type: "signal", from: body.id, data: body.data });
+      await this.send(room, "host", { type: "signal", from: body.id, data });
     }
     return json(200, { ok: true });
   }
@@ -382,14 +469,15 @@ export class Room {
     const body = await readJson(request);
     const room = await this.getRoom();
     if (!room) return json(200, { ok: true });
-    if (body.id === "host" && await equalSecret(room.hostToken, String(body.token || ""))) {
+    const provided = typeof body.token === "string" ? body.token : "";
+    if (body.id === "host" && room.hostTokenHash && secretEqual(room.hostTokenHash, await digest(provided))) {
       await this.endRoom();
     } else {
       const viewer = room.viewers.find((entry) => entry.id === body.id);
-      if (viewer && await equalSecret(viewer.token, String(body.token || ""))) {
+      if (viewer?.tokenHash && secretEqual(viewer.tokenHash, await digest(provided))) {
         room.viewers = room.viewers.filter((entry) => entry.id !== body.id);
         await this.saveRoom(room);
-        await this.send(room, "host", { type: "leave", id: body.id });
+        try { await this.send(room, "host", { type: "leave", id: body.id }); } catch {}
         const connection = this.connections.get(body.id);
         if (connection) {
           clearInterval(connection.heartbeat);
@@ -428,26 +516,26 @@ export class RateLimiter {
 
   async fetch(request) {
     const now = Date.now();
-    const rates = await this.state.storage.get("hostRates") || {};
+    const bucket = (request.headers.get("x-limit-bucket") || "host").slice(0, 32);
+    const limit = Math.min(5000, Math.max(1, Number(request.headers.get("x-limit-count")) || 10));
+    const storageKey = `rates:${bucket}`;
+    const rates = await this.state.storage.get(storageKey) || {};
     for (const [key, entry] of Object.entries(rates)) {
       if (entry.until <= now) delete rates[key];
     }
-
-    const ipKey = await digest(request.headers.get("x-client-ip") || "unknown");
+    const ipKey = await digest(`${bucket}:${request.headers.get("x-client-ip") || "unknown"}`);
     const current = rates[ipKey];
-    if (current && current.until > now && current.count >= 10) {
-      await this.state.storage.put("hostRates", rates);
-      return json(429, { error: "部屋の作成回数が多すぎます。しばらくしてからやり直してください" });
+    if (current && current.until > now && current.count >= limit) {
+      await this.state.storage.put(storageKey, rates);
+      return json(429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" });
+    }
+    if (!current && Object.keys(rates).length >= 2048) {
+      // 有効な記録を押し流して制限を回避させない。
+      return json(429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" });
     }
     if (!current || current.until <= now) rates[ipKey] = { count: 1, until: now + 60_000 };
     else current.count++;
-
-    const keys = Object.keys(rates);
-    if (keys.length > 512) {
-      keys.sort((a, b) => rates[a].until - rates[b].until);
-      for (const key of keys.slice(0, keys.length - 512)) delete rates[key];
-    }
-    await this.state.storage.put("hostRates", rates);
+    await this.state.storage.put(storageKey, rates);
     return json(200, { ok: true });
   }
 }
@@ -472,17 +560,38 @@ export default {
   },
 };
 
+async function checkRateLimit(env, request, bucket, count) {
+  const limiter = env.LIMITERS.get(env.LIMITERS.idFromName("rate-limits"));
+  return limiter.fetch("https://rate-limit.internal/check", {
+    method: "POST",
+    headers: {
+      "x-client-ip": request.headers.get("CF-Connecting-IP") || "unknown",
+      "x-limit-bucket": bucket,
+      "x-limit-count": String(count),
+    },
+  });
+}
+
 async function routeApi(request, url, env) {
   if (url.pathname === "/api/info" && request.method === "GET") return json(200, { ips: [] });
+  const rateRules = {
+    "/api/room": ["room", 60],
+    "/api/join": ["join", 30],
+    "/api/events": ["events", 120],
+    "/api/signal": ["signal", 1200],
+    "/api/close": ["close", 120],
+  };
+  const rule = rateRules[url.pathname];
+  if (rule) {
+    const allowed = await checkRateLimit(env, request, rule[0], rule[1]);
+    if (!allowed.ok) return allowed;
+  }
   if (url.pathname === "/api/host" && request.method === "POST") {
-    const limiter = env.LIMITERS.get(env.LIMITERS.idFromName("host-creation"));
-    const allowed = await limiter.fetch("https://rate-limit.internal/host", {
-      method: "POST",
-      headers: { "x-client-ip": request.headers.get("CF-Connecting-IP") || "unknown" },
-    });
+    const allowed = await checkRateLimit(env, request, "host", 10);
     if (!allowed.ok) return allowed;
     const body = await readJson(request);
-    const pin = String(body.pin || "");
+    const pin = typeof body.pin === "string" ? body.pin : body.pin == null ? "" : null;
+    if (pin === null) return json(400, { error: "PINは6〜8桁の数字にしてください" });
     if (pin && !/^\d{6,8}$/.test(pin)) return json(400, { error: "PINは6〜8桁の数字にしてください" });
     for (let attempt = 0; attempt < 8; attempt++) {
       const room = randomRoomCode();
@@ -504,7 +613,7 @@ async function routeApi(request, url, env) {
   if (request.method !== "GET" && request.method !== "HEAD") body = await readJson(request);
   const room = request.method === "GET"
     ? url.searchParams.get("room") || ""
-    : String(body?.room || "");
+    : typeof body?.room === "string" ? body.room : "";
   if (!roomPattern.test(room)) {
     if (url.pathname === "/api/room") return json(200, { exists: false });
     return json(404, { error: "部屋が見つかりません" });

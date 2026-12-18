@@ -62,7 +62,7 @@ test("agent reads PowerShell UTF-8 files with a byte-order mark", () => {
 test("key code mapping covers common special and function keys", () => {
   assert.equal(scanCodeForCode("KeyA"), 0x1E);
   assert.equal(scanCodeForCode("Digit0"), 0x0B);
-  assert.equal(scanCodeForCode("ArrowLeft"), 0x4B);
+  assert.equal(scanCodeForCode("ArrowLeft"), 0x14B);
   assert.equal(scanCodeForCode("F12"), 0x58);
   assert.equal(scanCodeForCode("ControlRight"), 0x11D);
   assert.equal(scanCodeForCode("MetaLeft"), 0x15B);

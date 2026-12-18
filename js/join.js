@@ -15,6 +15,9 @@ let wakeLock = null;
 let viewportTimer = 0;
 let resizeObserver = null;
 let controlGranted = false;
+let joining = false;
+let blackoutActive = false;
+const pressedPhysicalKeys = new Set();
 
 function setControlGranted(granted) {
   controlGranted = granted;
@@ -60,9 +63,26 @@ let heldButtons = 0;
 
 function sendInput(message, channel = "reliable") {
   if (!controlGranted) return;
+  // ブラックアウト中は新規入力を止める（解放系だけ通す）。
+  if (blackoutActive && !(message.t === "up" || (message.t === "key" && !message.down))) return;
   if (message.t === "down") heldButtons++;
   else if (message.t === "up") heldButtons = Math.max(0, heldButtons - 1);
   sendOnChannel(channel, message);
+}
+
+// 許可を落とす前に、押下中のキーとボタンをすべて解放する。
+function releaseAllInputs() {
+  if (!controlGranted) return;
+  for (const code of latchedSpecialKeys) sendInput({ t: "key", code, down: false });
+  latchedSpecialKeys.clear();
+  for (const code of pressedPhysicalKeys) sendInput({ t: "key", code, down: false });
+  pressedPhysicalKeys.clear();
+  for (const button of [0, 1, 2]) sendInput({ t: "up", btn: button, ...cursorPoint });
+  heldButtons = 0;
+  for (const button of document.querySelectorAll(".special-key")) {
+    button.classList.remove("active");
+    button.setAttribute("aria-pressed", "false");
+  }
 }
 
 function viewport() {
@@ -158,7 +178,7 @@ function receiveControlMessage(raw) {
     $("control-request-btn").disabled = true;
     setControlButton(true);
   } else if (message.t === "control-deny") {
-    releaseLatchedSpecialKeys();
+    releaseAllInputs();
     setControlGranted(false);
     for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
     activePointers.clear();
@@ -171,7 +191,7 @@ function receiveControlMessage(raw) {
     setControlButton(false);
     refreshRequestButton();
   } else if (message.t === "control-revoke") {
-    releaseLatchedSpecialKeys();
+    releaseAllInputs();
     setControlGranted(false);
     for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
     activePointers.clear();
@@ -187,14 +207,26 @@ function receiveControlMessage(raw) {
     agentReady = message.state === "connected";
     refreshRequestButton();
     updateControlStatusText();
+    const reasonText = message.reason === "agent-off"
+      || message.detail === "エージェント側の操作許可がOFFです"
+      || message.detail === "共有側のエージェント許可がOFFです"
+      ? "共有側でエージェントの「リモート操作を許可する」にチェックを入れてください。"
+      : message.reason === "control-off"
+        ? "共有側の「リモート操作を許可する」スイッチがOFFです。"
+        : null;
     $("agent-status").textContent = message.state === "none"
       ? "共有側に操作用エージェントがありません。操作入力は送信されません。"
       : message.state === "connected"
         ? "共有側の操作用エージェントに接続しています。"
-        : message.detail === "エージェント側の操作許可がOFFです"
-          ? "共有側でWindows通知領域のOneDisplayから操作許可を有効にしてください。"
-          : `操作用エージェントの状態: ${message.detail || message.state}`;
+        : reasonText || `操作用エージェントの状態: ${message.detail || message.state}`;
+    if (!controlGranted && !agentReady && reasonText) {
+      $("control-status").textContent = `操作リクエストはまだ送れません。${reasonText}`;
+    } else if (!controlGranted && agentReady) {
+      $("control-status").textContent = "操作リクエストを送れます。";
+    }
   } else if (message.t === "blackout") {
+    blackoutActive = Boolean(message.on);
+    if (blackoutActive) releaseAllInputs();
     $("blackout").classList.toggle("hidden", !message.on);
   } else if (message.t === "ping") {
     sendOnChannel("ctrl", { t: "pong", ts: message.ts });
@@ -371,12 +403,19 @@ function setupDocumentKeyboard() {
   document.addEventListener("keydown", (event) => {
     if (!controlGranted || !connection || event.isComposing || isFormTarget(event.target)) return;
     if (event.metaKey && event.code === "KeyR") return;
+    // ツールバーのボタンにフォーカスがある間はTab/Enter/SpaceをローカルUIに残す。
+    if (event.target instanceof HTMLElement && event.target.tagName === "BUTTON"
+      && ["Tab", "Enter", "Space"].includes(event.code)) return;
     event.preventDefault();
+    pressedPhysicalKeys.add(event.code);
     sendInput({ t: "key", code: event.code, down: true });
   });
   document.addEventListener("keyup", (event) => {
     if (!controlGranted || !connection || event.isComposing || isFormTarget(event.target)) return;
+    if (event.target instanceof HTMLElement && event.target.tagName === "BUTTON"
+      && ["Tab", "Enter", "Space"].includes(event.code)) return;
     event.preventDefault();
+    pressedPhysicalKeys.delete(event.code);
     sendInput({ t: "key", code: event.code, down: false });
   });
   document.addEventListener("paste", (event) => {
@@ -598,10 +637,12 @@ function setupViewerControls() {
       if (latchedSpecialKeys.has(code)) {
         latchedSpecialKeys.delete(code);
         button.classList.remove("active");
+        button.setAttribute("aria-pressed", "false");
         sendInput({ t: "key", code, down: false });
       } else {
         latchedSpecialKeys.add(code);
         button.classList.add("active");
+        button.setAttribute("aria-pressed", "true");
         sendInput({ t: "key", code, down: true });
       }
     });
@@ -609,13 +650,16 @@ function setupViewerControls() {
   installScreenControls();
 }
 
+let checkRoomSeq = 0;
 async function checkRoom() {
+  const seq = ++checkRoomSeq;
   const room = $("room-input").value.replace(/\D/g, "").slice(0, 6);
   $("room-input").value = room;
   $("pin-field").classList.add("hidden");
   if (room.length !== 6) return;
   try {
     const result = await api(`/api/room?room=${encodeURIComponent(room)}`);
+    if (seq !== checkRoomSeq) return;
     if (!result.exists) {
       showBanner("部屋が見つかりません。共有側で新しい部屋を作成してください。");
       return;
@@ -623,29 +667,41 @@ async function checkRoom() {
     $("pin-field").classList.toggle("hidden", !result.pinRequired);
     clearBanner();
   } catch (error) {
-    showBanner(error.message || "部屋を確認できませんでした。");
+    if (seq === checkRoomSeq) showBanner(error.message || "部屋を確認できませんでした。");
   }
 }
 
 function send(data) {
-  if (!connection) return;
-  api("/api/signal", {
-    room: connection.room,
-    id: connection.id,
-    token: connection.token,
-    data,
-  }).catch((error) => {
-    console.warn("接続情報を送信できませんでした。", error);
-    if (connection) showBanner("接続情報を送信できませんでした。接続し直してください。");
-  });
+  const current = connection;
+  if (!current) return;
+  current.sendQueue = (current.sendQueue ?? Promise.resolve()).then(async () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await api("/api/signal", {
+          room: current.room, id: current.id, token: current.token, data,
+        });
+        return;
+      } catch (error) {
+        if (attempt === 2 || connection !== current) {
+          console.warn("接続情報を送信できませんでした。", error);
+          if (connection === current) showBanner("接続情報を送信できませんでした。接続し直してください。");
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+      }
+    }
+  }).catch(() => {});
 }
 
 async function receiveSignal(peer, data) {
   try {
     if (data.sdp) {
+      if (data.sdp.type !== "offer") return;
       await peer.setRemoteDescription(data.sdp);
       const pending = connection.pendingCandidates.splice(0);
-      for (const candidate of pending) await peer.addIceCandidate(candidate);
+      for (const candidate of pending) {
+        try { await peer.addIceCandidate(candidate); } catch {}
+      }
       if (data.sdp.type === "offer") {
         const answer = await peer.createAnswer();
         answer.sdp = tuneSdp(answer.sdp);
@@ -654,7 +710,7 @@ async function receiveSignal(peer, data) {
       }
     } else if (data.candidate) {
       if (peer.remoteDescription) await peer.addIceCandidate(data.candidate);
-      else connection.pendingCandidates.push(data.candidate);
+      else if (connection.pendingCandidates.length < 100) connection.pendingCandidates.push(data.candidate);
     }
   } catch (error) {
     console.error("WebRTC接続情報を処理できませんでした。", error);
@@ -708,6 +764,16 @@ function attemptPlay() {
 }
 
 async function join() {
+  if (joining || connection) return;
+  joining = true;
+  try {
+    await joinInner();
+  } finally {
+    joining = false;
+  }
+}
+
+async function joinInner() {
   clearBanner();
   if (!window.isSecureContext) {
     showBanner("閲覧には信頼済みHTTPS接続が必要です。HTTPSのURLで開き直してください（localhostを除く）。");
@@ -797,9 +863,14 @@ async function join() {
     connection.events = new EventSource(
       `/api/events?room=${encodeURIComponent(room)}&id=${encodeURIComponent(result.id)}&token=${encodeURIComponent(result.token)}`,
     );
-    connection.events.onmessage = async (event) => {
-      const message = JSON.parse(event.data);
-      if (message.type === "signal") await receiveSignal(peer, message.data);
+    connection.events.onopen = () => { if (connection?.peer === peer) clearBanner(); };
+    connection.events.onmessage = (event) => {
+      let message;
+      try { message = JSON.parse(event.data); } catch { return; }
+      if (message.type === "signal") {
+        connection.signalQueue = (connection.signalQueue ?? Promise.resolve())
+          .then(() => receiveSignal(peer, message.data)).catch(() => {});
+      }
       else if (message.type === "ended") {
         setStatus("共有が終了しました");
         leave(false);
@@ -824,6 +895,7 @@ async function join() {
     }
     sendViewport();
   } catch (error) {
+    if (/PIN/.test(error.message || "")) $("pin-field").classList.remove("hidden");
     showBanner(error.message || "部屋に接続できませんでした。");
   } finally {
     button.disabled = false;
@@ -837,9 +909,17 @@ function leave(notify = true) {
   document.querySelector(".page")?.classList.remove("fullscreen-active");
   window.clearInterval(statsTimer);
   statsTimer = 0;
+  releaseAllInputs();
   const current = connection;
   connection = null;
   setControlGranted(false);
+  blackoutActive = false;
+  $("blackout").classList.add("hidden");
+  setZoom(1);
+  setControlButton(false);
+  $("pin-input").value = "";
+  $("unmute-btn").classList.replace("primary", "secondary");
+  $("unmute-btn").querySelector("span").textContent = "音声OFF";
   agentReady = false;
   clearControlRequestTimer();
   for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
@@ -882,8 +962,15 @@ function leave(notify = true) {
   if (notify) clearBanner();
 }
 
+let checkRoomTimer = 0;
 $("room-input").addEventListener("input", () => {
   $("room-input").value = $("room-input").value.replace(/\D/g, "").slice(0, 6);
+  $("pin-input").value = "";
+  $("pin-field").classList.add("hidden");
+  window.clearTimeout(checkRoomTimer);
+  if ($("room-input").value.length === 6) {
+    checkRoomTimer = window.setTimeout(checkRoom, 400);
+  }
 });
 $("room-input").addEventListener("blur", checkRoom);
 $("join-card").addEventListener("submit", (event) => { event.preventDefault(); join(); });
@@ -979,9 +1066,12 @@ $("cursor-btn").addEventListener("click", () => {
 });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") requestWakeLock();
-  else if (wakeLock) {
-    wakeLock.release().catch((error) => console.warn("画面スリープ抑止を解除できませんでした。", error));
-    wakeLock = null;
+  else {
+    releaseAllInputs();
+    if (wakeLock) {
+      wakeLock.release().catch((error) => console.warn("画面スリープ抑止を解除できませんでした。", error));
+      wakeLock = null;
+    }
   }
 });
 window.addEventListener("resize", sendViewport);

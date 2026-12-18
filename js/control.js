@@ -79,7 +79,7 @@ export function parseControlMessage(channel, raw) {
 }
 
 export function acceptMessageRate(state, channel, now = Date.now()) {
-  const limit = channel === "input-fast" ? 250 : 200;
+  const limit = channel === "input-fast" ? 250 : channel === "ctrl" ? 60 : 200;
   const recent = state[channel] ?? (state[channel] = []);
   while (recent.length && recent[0] <= now - 1000) recent.shift();
   if (recent.length >= limit) return false;

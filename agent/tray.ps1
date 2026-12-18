@@ -1,8 +1,10 @@
 ﻿Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-$controlFile = Join-Path $env:TEMP "onedisplay-agent-control.json"
-$stateFile = Join-Path $env:TEMP "onedisplay-agent-state.json"
+$stateDir = Join-Path $env:LOCALAPPDATA "OneDisplay"
+New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+$controlFile = Join-Path $stateDir "onedisplay-agent-control.json"
+$stateFile = Join-Path $stateDir "onedisplay-agent-state.json"
 
 $notify = New-Object System.Windows.Forms.NotifyIcon
 $notify.Icon = [System.Drawing.SystemIcons]::Shield
@@ -25,6 +27,7 @@ $panic.Add_Click({
   $notify.ShowBalloonTip(3000, "OneDisplay", "緊急停止しました。すべての入力を解除しました。", [System.Windows.Forms.ToolTipIcon]::Warning)
 })
 $exit.Add_Click({
+  '{"enable":false,"panic":true}' | Set-Content -Encoding UTF8 -Path $controlFile
   $notify.Visible = $false
   [System.Windows.Forms.Application]::Exit()
 })

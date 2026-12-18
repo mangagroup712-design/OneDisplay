@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
+	"unicode/utf8"
 )
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -25,6 +27,7 @@ type wsConn struct {
 	reader *bufio.Reader
 	mu     sync.Mutex
 	closed bool
+	pings  []int64
 
 	authenticated bool
 	origin        string
@@ -73,6 +76,14 @@ func (c *wsConn) readMessage(maxPayload int) (string, error) {
 			c.writeFrame(0x8, nil)
 			return "", io.EOF
 		case 0x9: // ping
+			now := time.Now().UnixMilli()
+			c.pings = append(c.pings, now)
+			for len(c.pings) > 0 && c.pings[0] <= now-60_000 {
+				c.pings = c.pings[1:]
+			}
+			if len(c.pings) > 60 {
+				return "", errors.New("ping flood")
+			}
 			c.writeFrame(0xA, payload)
 		case 0xA: // pong
 			continue
@@ -82,6 +93,9 @@ func (c *wsConn) readMessage(maxPayload int) (string, error) {
 				return "", errors.New("message too large")
 			}
 			if fin {
+				if !utf8.Valid(assembled) {
+					return "", errors.New("invalid utf-8")
+				}
 				return string(assembled), nil
 			}
 		default:
@@ -96,8 +110,17 @@ func (c *wsConn) readFrame(maxPayload int) (opcode byte, payload []byte, fin boo
 		return 0, nil, false, err
 	}
 	fin = header[0]&0x80 != 0
+	if header[0]&0x70 != 0 {
+		return 0, nil, false, errors.New("rsv bits set")
+	}
 	opcode = header[0] & 0x0F
 	masked := header[1]&0x80 != 0
+	if !masked {
+		return 0, nil, false, errors.New("unmasked client frame")
+	}
+	if opcode >= 0x8 && !fin {
+		return 0, nil, false, errors.New("fragmented control frame")
+	}
 	length := uint64(header[1] & 0x7F)
 	switch length {
 	case 126:
@@ -113,7 +136,7 @@ func (c *wsConn) readFrame(maxPayload int) (opcode byte, payload []byte, fin boo
 		}
 		length = binary.BigEndian.Uint64(buf)
 	}
-	if length > uint64(maxPayload) {
+	if length > uint64(maxPayload) || (opcode >= 0x8 && length > 125) {
 		return 0, nil, false, errors.New("frame too large")
 	}
 	var mask [4]byte
@@ -134,12 +157,19 @@ func (c *wsConn) readFrame(maxPayload int) (opcode byte, payload []byte, fin boo
 	return opcode, payload, fin, nil
 }
 
+func (c *wsConn) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
 func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
 		return io.EOF
 	}
+	c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	var header []byte
 	header = append(header, 0x80|opcode)
 	switch {

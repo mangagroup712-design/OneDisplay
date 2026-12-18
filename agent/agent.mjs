@@ -12,15 +12,33 @@ import { scanCodeForCode } from "./input-map.mjs";
 // another agent (exe or Node) is already running splits pairing: the page
 // talks to the first agent while the user types the second agent's code.
 const port = 17655;
-const stateFile = path.join(os.tmpdir(), "onedisplay-agent-state.json");
-const controlFile = path.join(os.tmpdir(), "onedisplay-agent-control.json");
+// 同意ファイルはユーザー専用ディレクトリに置く（TEMP直下の予測可能パスを避ける）。
+const stateDir = process.platform === "win32" && process.env.LOCALAPPDATA
+  ? path.join(process.env.LOCALAPPDATA, "OneDisplay")
+  : path.join(os.tmpdir(), "onedisplay-agent");
+fs.mkdirSync(stateDir, { recursive: true });
+const stateFile = path.join(stateDir, "onedisplay-agent-state.json");
+const controlFile = path.join(stateDir, "onedisplay-agent-control.json");
 let controlEnabled = false;
 let controlExpiresAt = 0;
 let controlTimeoutMinutes = Number(process.env.ONEDISPLAY_CONTROL_MINUTES || 60);
-let pairingCode = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+if (!Number.isFinite(controlTimeoutMinutes) || controlTimeoutMinutes < 1 || controlTimeoutMinutes > 240) {
+  controlTimeoutMinutes = 60;
+}
+let pairingCode = "";
+let pairExpiresAt = 0;
 let pairFailures = 0;
+let pairLockUntil = 0;
+let pairLockStep = 0;
+let lastDialogAt = 0;
 let pairedToken = "";
 let pairedOrigin = "";
+let tokenExpiresAt = 0;
+function rotatePairingCode() {
+  pairingCode = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
+  pairExpiresAt = Date.now() + 10 * 60 * 1000;
+}
+rotatePairingCode();
 let targetDisplay = null;
 let activeKeys = new Set();
 let activeButtons = new Set();
@@ -59,17 +77,22 @@ function syncTrayControl() {
   controlEnabled = consent.enabled;
   controlExpiresAt = consent.expiresAt;
   if (consent.expired) fs.writeFileSync(controlFile, JSON.stringify({ enable: false }), "utf8");
-  if (wasEnabled && !controlEnabled) releaseInputs();
+  if (wasEnabled && !controlEnabled) releaseAll();
   writeState();
   if (wasEnabled !== controlEnabled) sendStateToAll();
 }
 
 function showPairDialog(code) {
   if (process.platform !== "win32") return;
+  const now = Date.now();
+  if (now - lastDialogAt < 60_000 && lastDialogAt !== 0) return;
+  lastDialogAt = now;
   const dialog = path.join(path.dirname(fileURLToPath(import.meta.url)), "pair-dialog.ps1");
-  spawn("powershell.exe", ["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-File", dialog, code], {
+  // コードはコマンドライン引数に載せず標準入力で渡す。
+  const child = spawn("powershell.exe", ["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-File", dialog], {
     windowsHide: true,
   });
+  child.stdin.end(code);
 }
 
 function hostAllowed(request) {
@@ -114,6 +137,7 @@ function startServer() {
     port,
     maxPayload: 4096,
     verifyClient: ({ req }, done) => {
+      if (wss && wss.clients.size >= 8) return done(false, 503, "too many connections");
       if (!hostAllowed(req)) return done(false, 403, "host rejected");
       if (!originAllowed(req.headers.origin)) return done(false, 403, "origin rejected");
       done(true);
@@ -143,26 +167,45 @@ function startServer() {
       try { message = JSON.parse(raw.toString("utf8")); } catch { return; }
       if (!message || typeof message !== "object") return;
       if (message.t === "pair") {
-        if (typeof message.code !== "string" || message.code !== pairingCode) {
-          pairFailures++;
-          if (pairFailures >= 5) {
-            // 総当たり対策にコードを作り直す。無言で永久に締め出すと
-            // 正しい利用者まで操作できなくなるため、新コードを再表示する。
-            pairFailures = 0;
-            pairingCode = String(crypto.randomInt(0, 1000000)).padStart(6, "0");
-            console.log(`ペアリングコードを再発行しました: ${pairingCode}`);
+        const now = Date.now();
+        const codeOk = typeof message.code === "string"
+          && message.code.length === pairingCode.length
+          && crypto.timingSafeEqual(Buffer.from(message.code), Buffer.from(pairingCode));
+        if (now < pairLockUntil || now > pairExpiresAt || !codeOk) {
+          if (now > pairExpiresAt) {
+            rotatePairingCode();
             showPairDialog(pairingCode);
-            send(ws, { t: "pair-failed", reason: "rotated" });
-          } else {
-            send(ws, { t: "pair-failed", reason: "mismatch", remaining: 5 - pairFailures });
+            send(ws, { t: "pair-failed", reason: "locked" });
+            return;
           }
+          if (now >= pairLockUntil) {
+            pairFailures++;
+            if (pairFailures >= 5) {
+              pairFailures = 0;
+              pairLockStep++;
+              pairLockUntil = now + 30_000 * 2 ** Math.min(pairLockStep - 1, 4);
+              rotatePairingCode();
+              showPairDialog(pairingCode);
+              send(ws, { t: "pair-failed", reason: "locked" });
+              return;
+            }
+          }
+          send(ws, { t: "pair-failed", reason: "mismatch" });
           return;
         }
         pairFailures = 0;
+        pairLockStep = 0;
         authenticated = true;
         ws.isPaired = true;
         pairedOrigin = origin;
         pairedToken = crypto.randomBytes(32).toString("hex");
+        tokenExpiresAt = now + 12 * 60 * 60 * 1000;
+        grantedViewers.clear();
+        targetDisplay = null;
+        rotatePairingCode(); // 単回使用
+        for (const client of wss.clients) {
+          if (client !== ws && client.isPaired) client.close();
+        }
         send(ws, { t: "paired", token: pairedToken });
         send(ws, {
           t: "status",
@@ -172,7 +215,13 @@ function startServer() {
         });
         return;
       }
-      if (!authenticated || message.token !== pairedToken || origin !== pairedOrigin) return;
+      if (!authenticated || !pairedToken || Date.now() > tokenExpiresAt
+        || typeof message.token !== "string"
+        || message.token.length !== pairedToken.length
+        || !crypto.timingSafeEqual(Buffer.from(message.token), Buffer.from(pairedToken))
+        || origin !== pairedOrigin) return;
+      // 入力以外のメッセージにも頻度制限を付ける。
+      if (message.t !== "input" && !validateRate(rate, "input", Date.now())) return;
       if (message.t === "grant") {
         // トレイ許可がOFFでも承認自体は記録する。入力は controlEnabled が
         // ONになるまで実行されないので、承認とトレイ許可の順序に依存しない。
@@ -221,7 +270,7 @@ function startServer() {
           windows?.sendUnicode(message.m.s);
         }
       } else if (message.t === "list-displays") {
-        send(ws, { t: "displays", list: windows?.listDisplays({ fresh: true }) || [] });
+        send(ws, { t: "displays", list: windows?.listDisplays() || [] });
       } else if (message.t === "set-target") {
         const displays = windows?.listDisplays() || [];
         targetDisplay = displays.find((display) => display.id === message.id) || null;
@@ -244,8 +293,16 @@ function startServer() {
         console.error("メッセージの処理に失敗しました:", error?.message ?? error);
       }
     });
+    const unauthTimer = setTimeout(() => { if (!authenticated) ws.close(); }, 30_000);
     ws.on("close", () => {
-      releaseAll();
+      clearTimeout(unauthTimer);
+      // 未認証接続の切断では共有状態に触れない。
+      if (authenticated) {
+        releaseAll();
+        pairedToken = "";
+        pairedOrigin = "";
+        targetDisplay = null;
+      }
       sendStateToAll();
     });
   });
@@ -255,8 +312,7 @@ function startServer() {
     // running agent's consent or leave a second tray icon behind.
     initializeControlAndTray();
     console.log(`OneDisplayエージェント待受: 127.0.0.1:${port}`);
-    console.log(`ペアリングコード: ${pairingCode}`);
-    console.log("共有ページでこのコードを入力し、通知領域のOneDisplayから「リモート操作を許可」を選んでください。");
+    console.log("共有ページでダイアログのコードを入力し、通知領域のOneDisplayから「リモート操作を許可」を選んでください。");
     showPairDialog(pairingCode);
   });
 }

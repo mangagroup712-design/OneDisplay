@@ -47,6 +47,7 @@ const (
 	menuDisable = 1002
 	menuPanic   = 1003
 	menuExit    = 1004
+	menuPair    = 1005
 )
 
 type wndClassEx struct {
@@ -137,6 +138,7 @@ func showTrayMenu() {
 	} else {
 		add(menuEnable, "リモート操作を許可")
 	}
+	add(menuPair, "ペアリングコードを表示")
 	add(menuPanic, "緊急停止")
 	add(menuExit, "終了")
 
@@ -151,9 +153,18 @@ func showTrayMenu() {
 		ag.setControl(true)
 	case menuDisable:
 		ag.setControl(false)
+	case menuPair:
+		ag.mu.Lock()
+		ag.rotatePairingCodeLocked()
+		code := ag.pairingCode
+		ag.mu.Unlock()
+		if code != "" {
+			showPairDialog(code)
+		}
 	case menuPanic:
 		ag.panicStop()
 	case menuExit:
+		ag.panicStop()
 		procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&trayIcon)))
 		procPostQuitMessage.Call(0)
 	}

@@ -9,6 +9,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -28,7 +29,7 @@ import (
 	"time"
 )
 
-const version = "1.1.4"
+const version = "1.2.0"
 
 var ports = []int{17655, 17656, 17657, 17658, 17659}
 
@@ -50,9 +51,14 @@ type agent struct {
 	controlExpires time.Time
 	controlTimeout time.Duration
 	pairingCode    string
+	pairExpires    time.Time
 	pairFailures   int
+	pairLockUntil  time.Time
+	pairLockStep   int
+	lastDialogAt   time.Time
 	pairedToken    string
 	pairedOrigin   string
+	tokenExpires   time.Time
 	targetDisplay  *display
 	grantedViewers map[string]bool
 	activeKeys     map[string]bool
@@ -67,12 +73,25 @@ var ag = &agent{
 	clients:        map[*wsConn]bool{},
 }
 
-func newPairingCode() string {
+func newPairingCode() (string, bool) {
 	n, err := rand.Int(rand.Reader, big.NewInt(1000000))
 	if err != nil {
-		return "000000"
+		return "", false
 	}
-	return fmt.Sprintf("%06d", n.Int64())
+	return fmt.Sprintf("%06d", n.Int64()), true
+}
+
+// rotatePairingCode issues a fresh single-use code. Caller holds a.mu.
+// Returns false when randomness is unavailable (fail closed).
+func (a *agent) rotatePairingCodeLocked() bool {
+	code, ok := newPairingCode()
+	if !ok {
+		a.pairingCode = ""
+		return false
+	}
+	a.pairingCode = code
+	a.pairExpires = time.Now().Add(10 * time.Minute)
+	return true
 }
 
 func originAllowed(origin string) bool {
@@ -141,6 +160,8 @@ func (a *agent) setControl(enabled bool) {
 		a.controlExpires = time.Now().Add(a.controlTimeout)
 	} else {
 		a.controlExpires = time.Time{}
+		// 同意OFFで既存grantも失効させる（後からONで復活させない）。
+		a.grantedViewers = map[string]bool{}
 	}
 	a.mu.Unlock()
 	if was && !enabled {
@@ -247,8 +268,12 @@ func validateInput(m *inputMessage, rawLen int) bool {
 
 func (a *agent) mapPoint(x, y float64) (int, int, bool) {
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.mapPointLocked(x, y)
+}
+
+func (a *agent) mapPointLocked(x, y float64) (int, int, bool) {
 	target := a.targetDisplay
-	a.mu.Unlock()
 	var mon display
 	if target != nil {
 		mon = *target
@@ -279,6 +304,13 @@ func (a *agent) mapPoint(x, y float64) (int, int, bool) {
 }
 
 func (a *agent) handleInput(c *wsConn, viewer string, raw json.RawMessage) {
+	// 認可確認と注入を同じ排他区間で行い、同意OFF/panicとの競合で
+	// 解放後にdownが残る経路を潰す。
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.controlEnabled || !a.grantedViewers[viewer] {
+		return
+	}
 	var m inputMessage
 	if err := json.Unmarshal(raw, &m); err != nil || !validateInput(&m, len(raw)) {
 		return
@@ -297,25 +329,23 @@ func (a *agent) handleInput(c *wsConn, viewer string, raw json.RawMessage) {
 			return
 		}
 		c.seqByViewer[viewer] = *m.Seq
-		if x, y, ok := a.mapPoint(*m.X, *m.Y); ok {
+		if x, y, ok := a.mapPointLocked(*m.X, *m.Y); ok {
 			platformMoveMouse(x, y)
 		}
 	case "down", "up":
 		down := m.T == "down"
-		a.mu.Lock()
 		if down {
 			a.activeButtons[*m.Btn] = true
 		} else {
 			delete(a.activeButtons, *m.Btn)
 		}
-		a.mu.Unlock()
-		if x, y, ok := a.mapPoint(*m.X, *m.Y); ok {
+		if x, y, ok := a.mapPointLocked(*m.X, *m.Y); ok {
 			platformMouseButtonAt(x, y, *m.Btn, down)
 		} else {
 			platformMouseButton(*m.Btn, down)
 		}
 	case "wheel":
-		if x, y, ok := a.mapPoint(*m.X, *m.Y); ok {
+		if x, y, ok := a.mapPointLocked(*m.X, *m.Y); ok {
 			platformMoveMouse(x, y)
 		}
 		platformMouseWheel(*m.DX, *m.DY)
@@ -324,13 +354,11 @@ func (a *agent) handleInput(c *wsConn, viewer string, raw json.RawMessage) {
 		if !ok {
 			return
 		}
-		a.mu.Lock()
 		if *m.Down {
 			a.activeKeys[m.Code] = true
 		} else {
 			delete(a.activeKeys, m.Code)
 		}
-		a.mu.Unlock()
 		platformSendKey(scan, *m.Down)
 	case "text":
 		platformSendUnicode(*m.S)
@@ -357,34 +385,79 @@ func (a *agent) handleMessage(c *wsConn, raw string) {
 		return
 	}
 	if msg.T == "pair" {
+		now := time.Now()
 		a.mu.Lock()
-		if msg.Code != a.pairingCode {
+		if now.Before(a.pairLockUntil) || a.pairingCode == "" || now.After(a.pairExpires) {
+			expired := a.pairingCode != "" && now.After(a.pairExpires)
+			if expired {
+				a.rotatePairingCodeLocked()
+			}
+			code := a.pairingCode
+			showDialog := expired && now.Sub(a.lastDialogAt) > time.Minute
+			if showDialog {
+				a.lastDialogAt = now
+			}
+			a.mu.Unlock()
+			if showDialog && code != "" {
+				showPairDialog(code)
+			}
+			sendJSON(c, map[string]any{"t": "pair-failed", "reason": "locked"})
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(msg.Code), []byte(a.pairingCode)) != 1 {
 			a.pairFailures++
 			failures := a.pairFailures
 			rotated := false
 			if failures >= 5 {
 				a.pairFailures = 0
-				a.pairingCode = newPairingCode()
+				a.pairLockStep++
+				lock := time.Duration(30<<min(a.pairLockStep-1, 4)) * time.Second
+				a.pairLockUntil = now.Add(lock)
+				a.rotatePairingCodeLocked()
 				rotated = true
 			}
 			code := a.pairingCode
-			a.mu.Unlock()
-			if rotated {
-				log.Printf("ペアリングコードを再発行しました: %s", code)
-				showPairDialog(code)
-				sendJSON(c, map[string]any{"t": "pair-failed", "reason": "rotated"})
-			} else {
-				sendJSON(c, map[string]any{"t": "pair-failed", "reason": "mismatch", "remaining": 5 - failures})
+			showDialog := rotated && now.Sub(a.lastDialogAt) > time.Minute
+			if showDialog {
+				a.lastDialogAt = now
 			}
+			a.mu.Unlock()
+			if showDialog && code != "" {
+				showPairDialog(code)
+			}
+			reason := "mismatch"
+			if rotated {
+				reason = "locked"
+			}
+			sendJSON(c, map[string]any{"t": "pair-failed", "reason": reason})
 			return
 		}
 		a.pairFailures = 0
+		a.pairLockStep = 0
 		tokenBytes := make([]byte, 32)
-		rand.Read(tokenBytes)
+		if _, err := rand.Read(tokenBytes); err != nil {
+			a.mu.Unlock()
+			sendJSON(c, map[string]any{"t": "pair-failed", "reason": "locked"})
+			return
+		}
+		// コードは単回使用。成功直後に失効させ、新コードへ差し替える。
+		a.rotatePairingCodeLocked()
 		a.pairedToken = hex.EncodeToString(tokenBytes)
 		a.pairedOrigin = c.origin
+		a.tokenExpires = now.Add(12 * time.Hour)
+		a.grantedViewers = map[string]bool{}
+		a.targetDisplay = nil
 		token := a.pairedToken
+		var others []*wsConn
+		for other := range a.clients {
+			if other != c && other.authenticated {
+				others = append(others, other)
+			}
+		}
 		a.mu.Unlock()
+		for _, other := range others {
+			other.close()
+		}
 		c.authenticated = true
 		sendJSON(c, map[string]any{"t": "paired", "token": token})
 		a.mu.Lock()
@@ -396,7 +469,9 @@ func (a *agent) handleMessage(c *wsConn, raw string) {
 	}
 
 	a.mu.Lock()
-	authorized := c.authenticated && msg.Token == a.pairedToken && c.origin == a.pairedOrigin
+	authorized := c.authenticated && a.pairedToken != "" &&
+		subtle.ConstantTimeCompare([]byte(msg.Token), []byte(a.pairedToken)) == 1 &&
+		c.origin == a.pairedOrigin && time.Now().Before(a.tokenExpires)
 	a.mu.Unlock()
 	if !authorized {
 		return
@@ -426,12 +501,7 @@ func (a *agent) handleMessage(c *wsConn, raw string) {
 			a.releaseInputs()
 		}
 	case "input":
-		a.mu.Lock()
-		allowed := a.controlEnabled && a.grantedViewers[msg.Viewer]
-		a.mu.Unlock()
-		if allowed {
-			a.handleInput(c, msg.Viewer, msg.M)
-		}
+		a.handleInput(c, msg.Viewer, msg.M)
 	case "list-displays":
 		sendJSON(c, map[string]any{"t": "displays", "list": platformListDisplays()})
 	case "set-target":
@@ -470,6 +540,13 @@ func (a *agent) serveWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "origin rejected", http.StatusForbidden)
 		return
 	}
+	a.mu.Lock()
+	if len(a.clients) >= 8 {
+		a.mu.Unlock()
+		http.Error(w, "too many connections", http.StatusServiceUnavailable)
+		return
+	}
+	a.mu.Unlock()
 	c, err := wsAccept(w, r)
 	if err != nil {
 		return
@@ -480,13 +557,40 @@ func (a *agent) serveWS(w http.ResponseWriter, r *http.Request) {
 	a.mu.Unlock()
 	sendJSON(c, map[string]any{"t": "hello", "kind": "exe", "version": version})
 	defer func() {
+		wasAuthenticated := c.authenticated
 		a.mu.Lock()
 		delete(a.clients, c)
+		if wasAuthenticated {
+			// ペアリング済み接続の切断でgrant/token/targetを失効させる。
+			// 未認証接続の切断では共有状態に触れない。
+			a.grantedViewers = map[string]bool{}
+			a.pairedToken = ""
+			a.pairedOrigin = ""
+			a.targetDisplay = nil
+		}
 		a.mu.Unlock()
-		a.releaseInputs()
+		if wasAuthenticated {
+			a.releaseInputs()
+		}
 		c.close()
 	}()
+	// 未認証接続は30秒、認証後は90秒無通信で切る（pingで延命）。
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			if c.isClosed() {
+				return
+			}
+			c.writeFrame(0x9, nil)
+		}
+	}()
 	for {
+		deadline := 90 * time.Second
+		if !c.authenticated {
+			deadline = 30 * time.Second
+		}
+		c.conn.SetReadDeadline(time.Now().Add(deadline))
 		raw, err := c.readMessage(4096)
 		if err != nil {
 			return
@@ -514,13 +618,17 @@ func main() {
 	log.Printf("OneDisplayAgent %s 起動", version)
 	minutes := 60
 	if v := os.Getenv("ONEDISPLAY_CONTROL_MINUTES"); v != "" {
-		fmt.Sscanf(v, "%d", &minutes)
-		if minutes <= 0 {
+		if _, err := fmt.Sscanf(v, "%d", &minutes); err != nil {
+			minutes = 60
+		}
+		if minutes < 1 || minutes > 240 {
 			minutes = 60
 		}
 	}
 	ag.controlTimeout = time.Duration(minutes) * time.Minute
-	ag.pairingCode = newPairingCode()
+	if !ag.rotatePairingCodeLocked() {
+		log.Fatal("乱数を生成できないため起動を中止します")
+	}
 	if *allowControl || os.Getenv("ONEDISPLAY_ALLOW_CONTROL") == "1" {
 		ag.controlEnabled = true
 		ag.controlExpires = time.Now().Add(ag.controlTimeout)
@@ -554,14 +662,13 @@ func main() {
 	}
 	boundPort := ports[0]
 	log.Printf("OneDisplayエージェント待受: 127.0.0.1:%d", boundPort)
-	log.Printf("ペアリングコード: %s", ag.pairingCode)
-	log.Print("共有ページでこのコードを入力し、ダイアログの「リモート操作を許可する」にチェックを入れてください。")
+	log.Print("共有ページでダイアログのコードを入力し、「リモート操作を許可する」にチェックを入れてください。")
 	showPairDialog(ag.pairingCode)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", ag.serveWS)
 	go func() {
-		server := &http.Server{Handler: mux}
+		server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 		if err := server.Serve(listener); err != nil {
 			log.Fatal(err)
 		}

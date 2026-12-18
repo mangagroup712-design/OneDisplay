@@ -261,7 +261,10 @@ function startServer() {
         if (!validateInputMessage(message.m)) return;
         if (!inputAllowedByScopes(grant, message.m, activeKeys)) return;
         const kind = message.m.t === "move" ? "move" : "input";
-        if (!validateRate(rate, kind, Date.now())) return;
+        // 解放系はレート制限で落とさない（キー残留防止）。
+        const releaseOnly = message.m.t === "up" || (message.m.t === "key" && !message.m.down)
+          || (message.m.t === "keysync" && message.m.codes.length === 0);
+        if (!releaseOnly && !validateRate(rate, kind, Date.now())) return;
         const monitor = targetDisplay || windows?.primaryDisplay?.() || null;
         const desktop = windows?.virtualDesktopBounds();
         if (message.m.t === "move") {
@@ -298,6 +301,22 @@ function startServer() {
             windows?.sendKey(scan, true);
           } else if (activeKeys.delete(message.m.code)) {
             windows?.sendKey(scan, false);
+          }
+        } else if (message.m.t === "keysync") {
+          // 閲覧側の押下集合を正として照合する。keyupを取りこぼしても
+          // 次の同期で残留キーが解放される。
+          const desired = new Set(message.m.codes.filter((code) => scanCodeForCode(code)));
+          for (const code of [...activeKeys]) {
+            if (!desired.has(code)) {
+              activeKeys.delete(code);
+              windows?.sendKey(scanCodeForCode(code), false);
+            }
+          }
+          for (const code of desired) {
+            if (!activeKeys.has(code)) {
+              activeKeys.add(code);
+              windows?.sendKey(scanCodeForCode(code), true);
+            }
           }
         } else if (message.m.t === "text") {
           windows?.sendUnicode(message.m.s);

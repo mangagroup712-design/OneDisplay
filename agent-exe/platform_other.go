@@ -19,9 +19,9 @@ func platformMouseButton(button int, down bool) {
 	stubInputCount++
 	log.Printf("[stub] button %d down=%v", button, down)
 }
-func platformMouseWheel(dx, dy float64) {
+func platformMouseWheelUnits(vertical, horizontal int32) {
 	stubInputCount++
-	log.Printf("[stub] wheel %v %v", dx, dy)
+	log.Printf("[stub] wheel units v=%d h=%d", vertical, horizontal)
 }
 func platformSendKey(scanCode int, down bool) {
 	stubInputCount++

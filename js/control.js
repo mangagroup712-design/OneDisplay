@@ -1,6 +1,6 @@
 const CONTROL_MESSAGES = {
   ctrl: new Set(["hello", "viewport", "control-request", "ping", "pong"]),
-  "input-reliable": new Set(["down", "up", "key", "wheel", "text"]),
+  "input-reliable": new Set(["down", "up", "key", "wheel", "text", "keysync"]),
   "input-fast": new Set(["move"]),
 };
 
@@ -68,6 +68,12 @@ export function parseControlMessage(channel, raw) {
       && typeof message.code === "string" && /^[A-Za-z][A-Za-z0-9]{0,31}$/.test(message.code)
       && typeof message.down === "boolean" ? message : null;
   }
+  if (message.t === "keysync") {
+    return hasKeys(message, ["t", "codes"])
+      && Array.isArray(message.codes) && message.codes.length <= 32
+      && message.codes.every((code) => typeof code === "string" && /^[A-Za-z][A-Za-z0-9]{0,31}$/.test(code))
+      && new Set(message.codes).size === message.codes.length ? message : null;
+  }
   if (message.t === "wheel") {
     return hasKeys(message, ["t", "dx", "dy", "x", "y"])
       && Number.isFinite(message.dx) && Math.abs(message.dx) <= 12000
@@ -116,5 +122,42 @@ export function normalizedVideoPoint(video, clientX, clientY) {
   return {
     x: (clientX - rect.left) / rect.width,
     y: (clientY - rect.top) / rect.height,
+  };
+}
+
+// wheel delta の単位を「ピクセル相当」へ正規化する。マウス1ノッチは
+// pixel モードで約100、line モード（Firefox等）で3行、page モードで1ページ。
+// 正規化しないとブラウザ間でスクロール量が桁違いになる。
+export function normalizeWheelDelta(value, deltaMode, pageSize = 800) {
+  if (!Number.isFinite(value)) return 0;
+  if (deltaMode === 1) return value * (100 / 3);
+  if (deltaMode === 2) return value * Math.max(100, pageSize || 800);
+  return value;
+}
+
+// 細かい wheel delta を合体してから送る。タッチパッドは1秒に100回超の
+// 小さい delta を出すため、そのまま送るとレート制限で取りこぼし、
+// エージェント側の整数化でも端数が消えて不安定になる。
+export function createWheelCoalescer(flush, schedule) {
+  let pending = null;
+  let scheduled = false;
+  return {
+    push(dx, dy, point) {
+      if (!pending) pending = { dx: 0, dy: 0, x: point.x, y: point.y };
+      pending.dx += dx;
+      pending.dy += dy;
+      pending.x = point.x;
+      pending.y = point.y;
+      if (!scheduled) {
+        scheduled = true;
+        schedule(() => {
+          scheduled = false;
+          const message = pending;
+          pending = null;
+          if (message && (message.dx !== 0 || message.dy !== 0)) flush(message);
+        });
+      }
+    },
+    clear() { pending = null; },
   };
 }

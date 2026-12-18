@@ -105,24 +105,14 @@ func platformMouseButton(button int, down bool) {
 	inject([]winInput{mouseInput(0, 0, 0, flag)})
 }
 
-func wheelUnits(value float64) int32 {
-	units := int32(value * 1.2)
-	limit := int32(120 * 30)
-	if units > limit {
-		units = limit
-	}
-	if units < -limit {
-		units = -limit
-	}
-	return units
-}
-
-func platformMouseWheel(dx, dy float64) {
+// platformMouseWheelUnits は変換済みの整数単位を注入する。端数の保持は
+// main.go の wheelAccumulator が行う（細かい delta の切り捨て防止）。
+func platformMouseWheelUnits(vertical, horizontal int32) {
 	var inputs []winInput
-	if vertical := wheelUnits(-dy); vertical != 0 {
+	if vertical != 0 {
 		inputs = append(inputs, mouseInput(0, 0, uint32(vertical), mouseWheelFlag))
 	}
-	if horizontal := wheelUnits(dx); horizontal != 0 {
+	if horizontal != 0 {
 		inputs = append(inputs, mouseInput(0, 0, uint32(horizontal), mouseHWheel))
 	}
 	inject(inputs)

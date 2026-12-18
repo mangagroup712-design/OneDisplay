@@ -26,6 +26,12 @@ export function validateInputMessage(message) {
       && Number.isFinite(message.x) && message.x >= 0 && message.x <= 1
       && Number.isFinite(message.y) && message.y >= 0 && message.y <= 1;
   }
+  if (message.t === "keysync") {
+    return Object.keys(message).length === 2
+      && Array.isArray(message.codes) && message.codes.length <= 32
+      && message.codes.every((code) => typeof code === "string" && /^[A-Za-z][A-Za-z0-9]{0,31}$/.test(code))
+      && new Set(message.codes).size === message.codes.length;
+  }
   if (message.t === "text") {
     return Object.keys(message).length === 2
       && typeof message.s === "string" && message.s.length <= 200;
@@ -124,11 +130,39 @@ export function isSystemKey(code, activeKeys) {
 // 解放系（up / key up）は権限外でも通し、押下残留を防ぐ。
 export function inputAllowedByScopes(grant, message, activeKeys) {
   if (!grant || !message) return false;
-  if (message.t === "up" || (message.t === "key" && !message.down)) return true;
+  if (message.t === "up" || (message.t === "key" && !message.down)
+    || (message.t === "keysync" && message.codes.length === 0)) return true;
+  if (message.t === "keysync") {
+    return grant.keyboard === true
+      && message.codes.every((code) => !isSystemKey(code, new Set(message.codes)) || grant.system === true);
+  }
   if (["move", "down", "wheel"].includes(message.t)) return grant.mouse === true;
   if (message.t === "text") return grant.keyboard === true;
   if (message.t === "key") {
     return grant.keyboard === true && (!isSystemKey(message.code, activeKeys) || grant.system === true);
   }
   return false;
+}
+
+// wheel の端数を保持して整数単位へ変換する。細かい delta を毎回
+// 切り捨て/丸めると、ゆっくりしたスクロールが消えたり跳ねたりする。
+// 100px相当 = 120単位（1ノッチ）。
+export function createWheelAccumulator() {
+  let remainderX = 0;
+  let remainderY = 0;
+  const convert = (value, remainder) => {
+    const total = remainder + value * 1.2 + Math.sign(value) * 1e-9;
+    const units = Math.trunc(total);
+    return [Math.max(-3600, Math.min(3600, units)), total - units];
+  };
+  return {
+    push(dx, dy) {
+      const [horizontal, rx] = convert(dx, remainderX);
+      const [vertical, ry] = convert(-dy, remainderY);
+      remainderX = rx;
+      remainderY = ry;
+      return { horizontal, vertical };
+    },
+    reset() { remainderX = 0; remainderY = 0; },
+  };
 }

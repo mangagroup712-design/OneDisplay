@@ -458,20 +458,25 @@ function approveControlRequest(approved) {
 
 function receiveControlMessage(id, channelName, raw) {
   if (!session) return;
+  const message = parseControlMessage(channelName, raw);
+  if (!message) return;
   {
     const state = session.viewerInfo.get(id);
     if (!state) return;
-    if (!acceptMessageRate(state.limits, channelName)) return;
+    // 解放系はレート制限で落とさない。wheel等の洪水でkeyupが消えると
+    // 共有PC側にキーが残留する。
+    const releaseOnly = message.t === "up" || (message.t === "key" && !message.down)
+      || (message.t === "keysync" && message.codes.length === 0);
+    if (!releaseOnly && !acceptMessageRate(state.limits, channelName)) return;
   }
-  const message = parseControlMessage(channelName, raw);
-  if (!message) return;
   const peerState = session.viewerInfo.get(id);
   if (!peerState) return;
   if (channelName === "input-fast" || channelName === "input-reliable") {
     if (channelName === "input-fast" && !acceptSequence(peerState, message.seq)) return;
     if (!session.grants.has(id) || !session.agentConnected) return;
     // ブラックアウト中も解放系（up / key up）は通し、押下残留を防ぐ。
-    if (session.blackout && !(message.t === "up" || (message.t === "key" && !message.down))) return;
+    if (session.blackout && !(message.t === "up" || (message.t === "key" && !message.down)
+      || (message.t === "keysync" && message.codes.length === 0))) return;
     sendAgent({ t: "input", viewer: id, m: message });
     return;
   }

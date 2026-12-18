@@ -9,6 +9,7 @@ import {
   originAllowed,
   parseJsonConfig,
   resolveControlConsent,
+  createWheelAccumulator,
   validateInputMessage,
   validateRate,
 } from "../agent/core.mjs";
@@ -103,4 +104,29 @@ test("grant scopes separate mouse, keyboard and system keys (H4)", () => {
   assert.equal(inputAllowedByScopes(system, { t: "key", code: "MetaLeft", down: true }, none), true);
   assert.equal(isSystemKey("F4", new Set(["AltRight"])), true);
   assert.equal(isSystemKey("F4", none), false);
+});
+
+test("wheel accumulator carries fractional units instead of dropping them", () => {
+  const acc = createWheelAccumulator();
+  // 2pxずつ10回 = 20px相当 = 24単位。切り捨て方式では大半が消える。
+  let total = 0;
+  for (let i = 0; i < 10; i++) total += acc.push(0, 2).vertical;
+  assert.equal(total, -24);
+  // 1ノッチ100pxは120単位、符号はWindows側で反転する。
+  assert.equal(acc.push(0, 100).vertical, -120);
+  assert.equal(acc.push(100, 0).horizontal, 120);
+  acc.reset();
+  assert.equal(acc.push(0, 1).vertical, -1);
+});
+
+test("keysync validation and scope gating", () => {
+  assert.equal(validateInputMessage({ t: "keysync", codes: ["KeyA"] }), true);
+  assert.equal(validateInputMessage({ t: "keysync", codes: [] }), true);
+  assert.equal(validateInputMessage({ t: "keysync", codes: ["KeyA", "KeyA"] }), false);
+  const grant = { mouse: true, keyboard: true, system: false };
+  assert.equal(inputAllowedByScopes(grant, { t: "keysync", codes: [] }, new Set()), true);
+  assert.equal(inputAllowedByScopes(grant, { t: "keysync", codes: ["KeyA"] }, new Set()), true);
+  assert.equal(inputAllowedByScopes(grant, { t: "keysync", codes: ["MetaLeft"] }, new Set()), false);
+  assert.equal(inputAllowedByScopes({ mouse: true, keyboard: false, system: false },
+    { t: "keysync", codes: ["KeyA"] }, new Set()), false);
 });

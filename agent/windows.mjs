@@ -1,5 +1,6 @@
 import koffi from "koffi";
 import { spawnSync } from "node:child_process";
+import { createWheelAccumulator } from "./core.mjs";
 
 const user32 = koffi.load("user32.dll");
 const kernel32 = koffi.load("kernel32.dll");
@@ -147,13 +148,11 @@ export function mouseButton(button, down) {
 // ブラウザの deltaY は「下へスクロール」が正、Windows のホイールは「奥へ回す(上スクロール)」が正。
 // そのため縦方向は符号を反転する。横方向は、どちらも「右」が正なので反転しない。
 // ブラウザの1ノッチ(約100px)を Windows の1ノッチ(120)へ換算し、1回あたり±30ノッチに制限する。
-const WHEEL_LIMIT = 120 * 30;
-const wheelUnits = (value) => Math.max(-WHEEL_LIMIT, Math.min(WHEEL_LIMIT, Math.round(value * 1.2)));
+const wheelAccumulator = createWheelAccumulator();
 
 export function mouseWheel(dx, dy) {
   const inputs = [];
-  const vertical = wheelUnits(-dy);
-  const horizontal = wheelUnits(dx);
+  const { vertical, horizontal } = wheelAccumulator.push(dx, dy);
   if (vertical !== 0) inputs.push(mouseInput(0, 0, vertical >>> 0, MOUSEEVENTF_WHEEL));
   if (horizontal !== 0) inputs.push(mouseInput(0, 0, horizontal >>> 0, MOUSEEVENTF_HWHEEL));
   return inject(inputs);

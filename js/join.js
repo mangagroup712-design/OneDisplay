@@ -1,5 +1,5 @@
 import { RTC_CONFIG, tuneSdp, api } from "./rtc.js";
-import { normalizedVideoPoint } from "./control.js";
+import { createWheelCoalescer, normalizeWheelDelta, normalizedVideoPoint } from "./control.js";
 
 const $ = (id) => document.getElementById(id);
 const banner = $("banner");
@@ -35,6 +35,7 @@ function setInputTimer(fn, ms) {
 
 function setControlGranted(granted) {
   controlGranted = granted;
+  if (granted) startKeySyncHeartbeat(); else stopKeySyncHeartbeat();
   if (!granted) controlScopes = new Set();
   document.getElementById("viewer-panel")?.classList.toggle("control-granted", granted);
 }
@@ -55,10 +56,37 @@ let zoomScale = 1;
 const latchedSpecialKeys = new Set();
 const activePointers = new Map();
 
+// 押下中キーの正は「物理キー ∪ ラッチ特殊キー」。同じコードを両方で
+// 押しても、片方の解放で誤って up を送らないよう実効集合の変化だけ送る。
+function effectivePressedKeys() {
+  return new Set([...pressedPhysicalKeys, ...latchedSpecialKeys]);
+}
+let keySyncTimer = 0;
+function sendKeySync() {
+  if (!controlGranted) return;
+  sendInput({ t: "keysync", codes: [...effectivePressedKeys()] });
+}
+function updateKeySource(source, code, down) {
+  const before = effectivePressedKeys().has(code);
+  if (down) source.add(code); else source.delete(code);
+  const after = effectivePressedKeys().has(code);
+  if (before !== after) sendInput({ t: "key", code, down: after });
+  // keyup 取りこぼし時の自己回復用に、変化のたび状態も同期する。
+  sendKeySync();
+}
+function startKeySyncHeartbeat() {
+  window.clearInterval(keySyncTimer);
+  // 押下集合を1秒ごとに再送し、エージェント側で残留キーを照合解放する。
+  keySyncTimer = window.setInterval(sendKeySync, 1000);
+}
+function stopKeySyncHeartbeat() {
+  window.clearInterval(keySyncTimer);
+  keySyncTimer = 0;
+}
+
 function releaseLatchedSpecialKeys() {
   if (!controlGranted) return;
-  for (const code of latchedSpecialKeys) sendInput({ t: "key", code, down: false });
-  latchedSpecialKeys.clear();
+  for (const code of [...latchedSpecialKeys]) updateKeySource(latchedSpecialKeys, code, false);
   for (const button of document.querySelectorAll(".special-key")) button.classList.remove("active");
   setZoom(1);
 }
@@ -86,16 +114,35 @@ let heldButtons = 0;
 function sendInput(message, channel = "reliable") {
   if (!controlGranted) return;
   // H4権限分離（最終判定はエージェント側。ここは無駄送信の抑止）。
-  const releaseOnly = message.t === "up" || (message.t === "key" && !message.down);
+  const releaseOnly = message.t === "up" || (message.t === "key" && !message.down)
+    || (message.t === "keysync" && message.codes.length === 0);
   if (!releaseOnly) {
     if (["move", "down", "wheel"].includes(message.t) && !controlScopes.has("mouse")) return;
-    if ((message.t === "key" || message.t === "text") && !controlScopes.has("keyboard")) return;
+    if ((message.t === "key" || message.t === "text" || message.t === "keysync") && !controlScopes.has("keyboard")) return;
   }
   // ブラックアウト中は新規入力を止める（解放系だけ通す）。
-  if (blackoutActive && !(message.t === "up" || (message.t === "key" && !message.down))) return;
+  if (blackoutActive && !releaseOnly) return;
   if (message.t === "down") heldButtons++;
   else if (message.t === "up") heldButtons = Math.max(0, heldButtons - 1);
   sendOnChannel(channel, message);
+}
+
+// wheel は合体して約60回/秒に抑える。細かい delta の取りこぼしと
+// レート制限による keyup 圧迫を防ぐ。
+const wheelCoalescer = createWheelCoalescer(
+  (message) => sendInput({ t: "wheel", ...message }),
+  (fn) => window.setTimeout(fn, 16),
+);
+function queueWheel(dx, dy, point) {
+  if (!controlGranted || !point) return;
+  wheelCoalescer.push(dx, dy, point);
+}
+function queueWheelEvent(event, point) {
+  queueWheel(
+    normalizeWheelDelta(event.deltaX, event.deltaMode, window.innerWidth),
+    normalizeWheelDelta(event.deltaY, event.deltaMode, window.innerHeight),
+    point,
+  );
 }
 
 // 許可を落とす前に、押下中のキーとボタンをすべて解放する。
@@ -105,11 +152,16 @@ function releaseAllInputs() {
   pendingInputTimers.clear();
   for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
   activePointers.clear();
-  if (!controlGranted) return;
-  for (const code of latchedSpecialKeys) sendInput({ t: "key", code, down: false });
+  wheelCoalescer.clear();
+  if (!controlGranted) {
+    latchedSpecialKeys.clear();
+    pressedPhysicalKeys.clear();
+    return;
+  }
+  for (const code of effectivePressedKeys()) sendInput({ t: "key", code, down: false });
   latchedSpecialKeys.clear();
-  for (const code of pressedPhysicalKeys) sendInput({ t: "key", code, down: false });
   pressedPhysicalKeys.clear();
+  sendInput({ t: "keysync", codes: [] });
   for (const button of [0, 1, 2]) sendInput({ t: "up", btn: button, ...cursorPoint });
   heldButtons = 0;
   for (const button of document.querySelectorAll(".special-key")) {
@@ -425,7 +477,7 @@ function installPointerControls() {
       // 指の動きと逆向きに、内容が動く(ナチュラルスクロール)ので符号を反転して送る
       if (activePointers.size >= 2) {
         if (twoFingerTap && (Math.abs(center.x) > 2 || Math.abs(center.y) > 2)) twoFingerTap.scrolled = true;
-        sendInput({ t: "wheel", dx: -center.x, dy: -center.y, ...location });
+        queueWheel(-center.x * 2, -center.y * 2, location);
       }
       return;
     }
@@ -467,7 +519,7 @@ function installPointerControls() {
     const point = touchpadPoint(event);
     if (!point) return;
     event.preventDefault();
-    sendInput({ t: "wheel", dx: event.deltaX, dy: event.deltaY, ...point });
+    queueWheelEvent(event, point);
   }, { passive: false });
 }
 
@@ -481,16 +533,15 @@ function setupDocumentKeyboard() {
     if (event.target instanceof HTMLElement && event.target.tagName === "BUTTON"
       && ["Tab", "Enter", "Space"].includes(event.code)) return;
     event.preventDefault();
-    pressedPhysicalKeys.add(event.code);
-    sendInput({ t: "key", code: event.code, down: true });
+    // key repeat は再送しない（状態同期が押下維持を保証する）。
+    if (!event.repeat) updateKeySource(pressedPhysicalKeys, event.code, true);
   });
   document.addEventListener("keyup", (event) => {
-    if (!controlGranted || !connection || event.isComposing || isFormTarget(event.target)) return;
-    if (event.target instanceof HTMLElement && event.target.tagName === "BUTTON"
-      && ["Tab", "Enter", "Space"].includes(event.code)) return;
+    // 押下を送ったキーの解放は、フォーカス先やIME状態が変わっていても
+    // 必ず送る。ここで弾くと共有PC側にキーが残留する。
+    if (!pressedPhysicalKeys.has(event.code)) return;
     event.preventDefault();
-    pressedPhysicalKeys.delete(event.code);
-    sendInput({ t: "key", code: event.code, down: false });
+    updateKeySource(pressedPhysicalKeys, event.code, false);
   });
   document.addEventListener("paste", (event) => {
     if (!controlGranted || !connection || isFormTarget(event.target)) return;
@@ -508,14 +559,12 @@ function setupKeyboardInput() {
   input.addEventListener("keydown", (event) => {
     if (event.isComposing || compositionActive || !controlGranted) return;
     event.preventDefault();
-    pressedPhysicalKeys.add(event.code);
-    sendInput({ t: "key", code: event.code, down: true });
+    if (!event.repeat) updateKeySource(pressedPhysicalKeys, event.code, true);
   });
   input.addEventListener("keyup", (event) => {
-    if (event.isComposing || compositionActive || !controlGranted) return;
+    if (!pressedPhysicalKeys.has(event.code)) return;
     event.preventDefault();
-    pressedPhysicalKeys.delete(event.code);
-    sendInput({ t: "key", code: event.code, down: false });
+    updateKeySource(pressedPhysicalKeys, event.code, false);
   });
   input.addEventListener("compositionstart", () => { compositionActive = true; });
   input.addEventListener("compositionend", (event) => {
@@ -625,7 +674,7 @@ function installScreenControls() {
           const dx = current.x - lastCenter.x;
           const dy = current.y - lastCenter.y;
           if (twoFingerTap && (Math.abs(dx) > 2 || Math.abs(dy) > 2)) twoFingerTap.scrolled = true;
-          sendInput({ t: "wheel", dx: -dx, dy: -dy, ...touch.point });
+          queueWheel(-dx * 2, -dy * 2, touch.point);
         }
         lastCenter = current;
       } else if (startDistance > 0) {
@@ -693,7 +742,7 @@ function installScreenControls() {
     const point = pointerPoint(event);
     if (!point) return;
     event.preventDefault();
-    sendInput({ t: "wheel", dx: event.deltaX, dy: event.deltaY, ...point });
+    queueWheelEvent(event, point);
   }, { passive: false });
   viewport.addEventListener("contextmenu", (event) => event.preventDefault());
 }
@@ -706,20 +755,21 @@ function setupViewerControls() {
       if (!controlGranted) return;
       const code = button.dataset.code;
       if (button.dataset.mode === "tap") {
-        sendInput({ t: "key", code, down: true });
-        sendInput({ t: "key", code, down: false });
+        if (!effectivePressedKeys().has(code)) {
+          sendInput({ t: "key", code, down: true });
+          sendInput({ t: "key", code, down: false });
+          sendKeySync();
+        }
         return;
       }
       if (latchedSpecialKeys.has(code)) {
-        latchedSpecialKeys.delete(code);
         button.classList.remove("active");
         button.setAttribute("aria-pressed", "false");
-        sendInput({ t: "key", code, down: false });
+        updateKeySource(latchedSpecialKeys, code, false);
       } else {
-        latchedSpecialKeys.add(code);
         button.classList.add("active");
         button.setAttribute("aria-pressed", "true");
-        sendInput({ t: "key", code, down: true });
+        updateKeySource(latchedSpecialKeys, code, true);
       }
     });
   }

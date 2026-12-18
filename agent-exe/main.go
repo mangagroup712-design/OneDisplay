@@ -29,7 +29,7 @@ import (
 	"time"
 )
 
-const version = "1.3.0"
+const version = "1.3.1"
 
 var ports = []int{17655, 17656, 17657, 17658, 17659}
 
@@ -56,25 +56,27 @@ type grantScopes struct {
 }
 
 type agent struct {
-	mu             sync.Mutex
-	controlEnabled bool
-	controlExpires time.Time
-	controlTimeout time.Duration
-	pairingCode    string
-	pairExpires    time.Time
-	pairFailures   int
-	pairLockUntil  time.Time
-	pairLockStep   int
-	lastDialogAt   time.Time
-	pairedToken    string
-	pairedOrigin   string
-	tokenExpires   time.Time
-	targetDisplay  *display
-	grantedViewers map[string]grantScopes
-	activeKeys     map[string]bool
-	activeButtons  map[int]bool
-	clients        map[*wsConn]bool
-	pendingClients int
+	mu              sync.Mutex
+	controlEnabled  bool
+	controlExpires  time.Time
+	controlTimeout  time.Duration
+	pairingCode     string
+	pairExpires     time.Time
+	pairFailures    int
+	pairLockUntil   time.Time
+	pairLockStep    int
+	lastDialogAt    time.Time
+	pairedToken     string
+	pairedOrigin    string
+	tokenExpires    time.Time
+	targetDisplay   *display
+	grantedViewers  map[string]grantScopes
+	activeKeys      map[string]bool
+	activeButtons   map[int]bool
+	wheelRemainderX float64
+	wheelRemainderY float64
+	clients         map[*wsConn]bool
+	pendingClients  int
 }
 
 var ag = &agent{
@@ -222,6 +224,8 @@ func (a *agent) releaseInputsLocked() {
 	}
 	a.activeKeys = map[string]bool{}
 	a.activeButtons = map[int]bool{}
+	a.wheelRemainderX = 0
+	a.wheelRemainderY = 0
 	for _, key := range keys {
 		if scan, ok := scanCodeForCode(key); ok {
 			platformSendKey(scan, false)
@@ -249,16 +253,17 @@ func validateRate(window *[]int64, limit int, now int64) bool {
 }
 
 type inputMessage struct {
-	T    string   `json:"t"`
-	X    *float64 `json:"x"`
-	Y    *float64 `json:"y"`
-	Seq  *int64   `json:"seq"`
-	Btn  *int     `json:"btn"`
-	Code string   `json:"code"`
-	Down *bool    `json:"down"`
-	DX   *float64 `json:"dx"`
-	DY   *float64 `json:"dy"`
-	S    *string  `json:"s"`
+	T     string   `json:"t"`
+	X     *float64 `json:"x"`
+	Y     *float64 `json:"y"`
+	Seq   *int64   `json:"seq"`
+	Btn   *int     `json:"btn"`
+	Code  string   `json:"code"`
+	Down  *bool    `json:"down"`
+	Codes []string `json:"codes"`
+	DX    *float64 `json:"dx"`
+	DY    *float64 `json:"dy"`
+	S     *string  `json:"s"`
 }
 
 func unit(v *float64) bool { return v != nil && *v >= 0 && *v <= 1 }
@@ -277,6 +282,18 @@ func validateInput(m *inputMessage, rawLen int) bool {
 	case "wheel":
 		return m.DX != nil && m.DY != nil && *m.DX >= -12000 && *m.DX <= 12000 &&
 			*m.DY >= -12000 && *m.DY <= 12000 && unit(m.X) && unit(m.Y)
+	case "keysync":
+		if len(m.Codes) > 32 {
+			return false
+		}
+		seen := map[string]bool{}
+		for _, code := range m.Codes {
+			if len(code) == 0 || len(code) > 32 || seen[code] {
+				return false
+			}
+			seen[code] = true
+		}
+		return true
 	case "text":
 		return m.S != nil && len([]rune(*m.S)) <= 200
 	}
@@ -356,6 +373,33 @@ func isSystemKey(code string, activeKeys map[string]bool) bool {
 	return false
 }
 
+// wheelUnitsLocked は wheel delta（ピクセル相当、100=1ノッチ）を
+// Windows の整数単位（120=1ノッチ）へ変換し、端数を次回へ持ち越す。
+// 細かい delta を毎回切り捨てると、ゆっくりしたスクロールが消えたり
+// 跳ねたりして不安定になる。a.mu 保持下で呼ぶこと。
+func (a *agent) wheelUnitsLocked(dx, dy float64) (vertical, horizontal int32) {
+	convert := func(value float64, remainder *float64) int32 {
+		total := *remainder + value*1.2
+		if value > 0 {
+			total += 1e-9
+		} else if value < 0 {
+			total -= 1e-9
+		}
+		units := int32(total)
+		*remainder = total - float64(units)
+		if units > 120*30 {
+			units = 120 * 30
+		}
+		if units < -120*30 {
+			units = -120 * 30
+		}
+		return units
+	}
+	horizontal = convert(dx, &a.wheelRemainderX)
+	vertical = convert(-dy, &a.wheelRemainderY)
+	return vertical, horizontal
+}
+
 func (a *agent) handleInput(c *wsConn, viewer string, raw json.RawMessage) {
 	// 認可確認と注入を同じ排他区間で行い、同意OFF/panicとの競合で
 	// 解放後にdownが残る経路を潰す。
@@ -374,24 +418,38 @@ func (a *agent) handleInput(c *wsConn, viewer string, raw json.RawMessage) {
 		return
 	}
 	now := time.Now().UnixMilli()
+	// 解放系はレート制限で落とさない。wheel等の洪水でkeyupが消えると
+	// 共有PC側にキーが残留する。
+	releaseOnly := m.T == "up" || (m.T == "key" && m.Down != nil && !*m.Down) ||
+		(m.T == "keysync" && len(m.Codes) == 0)
 	if m.T == "move" {
 		if !validateRate(&c.rateMove, 250, now) {
 			return
 		}
-	} else if !validateRate(&c.rateInput, 200, now) {
+	} else if !releaseOnly && !validateRate(&c.rateInput, 200, now) {
 		return
 	}
 	// 権限分離（H4）: 解放系（up / key up）は権限取消後も通し残留を防ぐ。
-	releaseOnly := m.T == "up" || (m.T == "key" && m.Down != nil && !*m.Down)
 	if !releaseOnly {
 		switch m.T {
 		case "move", "down", "wheel":
 			if !grant.mouse {
 				return
 			}
-		case "text":
+		case "text", "keysync":
 			if !grant.keyboard {
 				return
+			}
+			if m.T == "keysync" && !grant.system {
+				desired := map[string]bool{}
+				for _, code := range m.Codes {
+					desired[code] = true
+				}
+				for _, code := range m.Codes {
+					if isSystemKey(code, desired) {
+						return
+					}
+				}
 			}
 		case "key":
 			if !grant.keyboard {
@@ -432,7 +490,8 @@ func (a *agent) handleInput(c *wsConn, viewer string, raw json.RawMessage) {
 	case "wheel":
 		if x, y, ok := a.mapPointLocked(*m.X, *m.Y); ok {
 			platformMoveMouse(x, y)
-			platformMouseWheel(*m.DX, *m.DY)
+			vertical, horizontal := a.wheelUnitsLocked(*m.DX, *m.DY)
+			platformMouseWheelUnits(vertical, horizontal)
 		}
 	case "key":
 		scan, ok := scanCodeForCode(m.Code)
@@ -445,6 +504,31 @@ func (a *agent) handleInput(c *wsConn, viewer string, raw json.RawMessage) {
 		} else if a.activeKeys[m.Code] {
 			delete(a.activeKeys, m.Code)
 			platformSendKey(scan, false)
+		}
+	case "keysync":
+		// 閲覧側の押下集合を正として照合する。keyupを取りこぼしても
+		// 次の同期（1秒周期）で残留キーが解放される。
+		desired := map[string]bool{}
+		for _, code := range m.Codes {
+			if _, ok := scanCodeForCode(code); ok {
+				desired[code] = true
+			}
+		}
+		for code := range a.activeKeys {
+			if !desired[code] {
+				delete(a.activeKeys, code)
+				if scan, ok := scanCodeForCode(code); ok {
+					platformSendKey(scan, false)
+				}
+			}
+		}
+		for code := range desired {
+			if !a.activeKeys[code] {
+				a.activeKeys[code] = true
+				if scan, ok := scanCodeForCode(code); ok {
+					platformSendKey(scan, true)
+				}
+			}
 		}
 	case "text":
 		platformSendUnicode(*m.S)

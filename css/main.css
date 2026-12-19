@@ -10,7 +10,7 @@
 html, body { margin: 0; min-height: 100%; }
 body {
   color: var(--ink);
-  font-family: "Outfit", system-ui, sans-serif;
+  font-family: system-ui, "Hiragino Sans", "Yu Gothic", "Noto Sans JP", sans-serif;
   background: radial-gradient(1200px 700px at 12% -10%, #ffc890 0%, transparent 55%),
     radial-gradient(900px 600px at 100% 0%, #ffe3a3 0%, transparent 45%),
     linear-gradient(165deg, #fff5eb 0%, #ffd2a3 48%, #ffbf85 100%);
@@ -23,15 +23,15 @@ body {
 @keyframes drift { from { transform: translate3d(0,0,0) scale(1); } to { transform: translate3d(-6%,-4%,0) scale(1.08); } }
 @keyframes rise { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: translateY(0); } }
 .site-header { position: relative; z-index: 2; width: min(920px, calc(100% - 2.5rem)); margin:0 auto; padding: .7rem 0 .25rem; display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
-.header-brand { color: var(--ink); font-family: "Fraunces", Georgia, serif; font-size: 1.55rem; font-weight: 600; letter-spacing: -.03em; text-decoration: none; }
+.header-brand { color: var(--ink); font-family: Georgia, "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif JP", serif; font-size: 1.55rem; font-weight: 600; letter-spacing: -.01em; text-decoration: none; }
 .header-nav { display: flex; gap: .8rem; align-items: center; }
 .header-nav a { color: var(--leaf); font-size: .88rem; text-decoration: none; }
 .header-nav a[aria-current="page"] { color: var(--ink); font-weight: 700; }
 .hero { flex: 1; display: flex; flex-direction: column; justify-content: center; width: min(920px, calc(100% - 2.5rem)); margin: 0 auto; padding: clamp(.75rem, 2.5vh, 1.5rem) 0; position: relative; z-index: 1; animation: rise .8s ease both; }
 .hero.narrow { max-width: 640px; }
-.brand { font-family: "Fraunces", Georgia, serif; font-size: clamp(3.2rem, 8vw, 5.4rem); font-weight: 600; line-height: .9; letter-spacing: -.04em; color: var(--ink); margin: 0 0 .7rem; }
+.brand { font-family: Georgia, "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif JP", serif; font-size: clamp(3.2rem, 8vw, 5.4rem); font-weight: 600; line-height: 1.05; letter-spacing: -.01em; color: var(--ink); margin: 0 0 .7rem; }
 .brand.small { font-size: clamp(2.2rem, 6vw, 3rem); margin-bottom: .45rem; }
-.headline { font-family: "Fraunces", Georgia, serif; font-size: clamp(1.35rem, 3.2vw, 1.85rem); font-weight: 500; line-height: 1.35; margin: 0 0 .75rem; color: var(--moss); }
+.headline { font-family: Georgia, "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif JP", serif; font-size: clamp(1.35rem, 3.2vw, 1.85rem); font-weight: 500; line-height: 1.4; letter-spacing: 0; margin: 0 0 .75rem; color: var(--moss); }
 .lede { margin: 0 0 clamp(.7rem, 2vh, 1.2rem); font-size: 1rem; line-height: 1.5; color: color-mix(in srgb, var(--ink) 72%, transparent); }
 .mono { font-family: ui-monospace, "Cascadia Code", monospace; font-size: .95em; }
 .form-shell { width: min(640px, 100%); display: grid; gap: .65rem; animation: rise .9s .12s ease both; }
@@ -526,4 +526,56 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 @media (orientation: portrait) and (max-width: 640px) {
   /* 操作許可後は特殊キー列と操作ボタンが重ならないよう、ボタンを隠す */
   .page.viewer-active.fullscreen-active #viewer-panel.control-granted #control-request-btn { display: none; }
+}
+
+/* 全画面は完全無UI: 映像だけを表示する（2026-12-19仕様）。
+   旧来の全画面レイアウト（ツールバー・特殊キー・タッチパッド・
+   モバイル縦の白枠ボタン群・ステータストースト・グラデーション背景）を
+   ここで上書きし、モバイル縦/横・PCで同じ「映像だけ」の状態にする。
+   入力送信の停止と押下解放はJS側の対応が別途必要（CSSでは止められない）。 */
+#viewer-panel:fullscreen,
+.page.viewer-active.fullscreen-active #viewer-panel {
+  width: 100vw; height: 100dvh; max-width: none; max-height: none;
+  margin: 0; padding: 0; border: 0; border-radius: 0;
+  display: block; overflow: hidden;
+  background: #000; color: #fff;
+  cursor: none;
+}
+#viewer-panel:fullscreen *,
+.page.viewer-active.fullscreen-active #viewer-panel * { cursor: none !important; }
+#viewer-panel:fullscreen .viewer-status,
+#viewer-panel:fullscreen #special-keybar,
+#viewer-panel:fullscreen #touchpad,
+#viewer-panel:fullscreen #agent-status,
+#viewer-panel:fullscreen #control-status,
+#viewer-panel:fullscreen .viewer-toolbar,
+#viewer-panel:fullscreen #keyboard-input,
+#viewer-panel:fullscreen .play-overlay,
+#viewer-panel:fullscreen .blackout,
+.page.viewer-active.fullscreen-active .viewer-status,
+.page.viewer-active.fullscreen-active #special-keybar,
+.page.viewer-active.fullscreen-active #touchpad,
+.page.viewer-active.fullscreen-active #agent-status,
+.page.viewer-active.fullscreen-active #control-status,
+.page.viewer-active.fullscreen-active .viewer-toolbar,
+.page.viewer-active.fullscreen-active #keyboard-input,
+.page.viewer-active.fullscreen-active .play-overlay,
+.page.viewer-active.fullscreen-active .blackout { display: none !important; }
+#viewer-panel:fullscreen .screen-stage,
+.page.viewer-active.fullscreen-active .screen-stage {
+  width: 100%; height: 100%; min-height: 0; margin: 0; padding: 0;
+  display: block; background: #000;
+}
+#viewer-panel:fullscreen .screen-viewport,
+.page.viewer-active.fullscreen-active .screen-viewport {
+  width: 100%; height: 100%; min-height: 0;
+  aspect-ratio: auto; overflow: hidden;
+  border: 0; border-radius: 0; background: #000;
+}
+#viewer-panel:fullscreen .screen-view,
+.page.viewer-active.fullscreen-active .screen-view {
+  display: block; width: 100%; height: 100%;
+  max-height: none; aspect-ratio: auto;
+  object-fit: contain; border-radius: 0; background: #000;
+  transform: none !important;
 }

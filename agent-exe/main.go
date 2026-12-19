@@ -28,7 +28,7 @@ import (
 	"time"
 )
 
-const version = "1.4.0"
+const version = "1.4.1"
 
 var ports = []int{17655, 17656, 17657, 17658, 17659}
 
@@ -148,9 +148,8 @@ func sendJSON(c *wsConn, message map[string]any) {
 	}
 }
 
-func (a *agent) broadcastStatus() {
+func (a *agent) broadcastMessage(message map[string]any) {
 	a.mu.Lock()
-	message := a.statusMessage()
 	clients := make([]*wsConn, 0, len(a.clients))
 	for c := range a.clients {
 		if c.authenticated {
@@ -161,6 +160,13 @@ func (a *agent) broadcastStatus() {
 	for _, c := range clients {
 		sendJSON(c, message)
 	}
+}
+
+func (a *agent) broadcastStatus() {
+	a.mu.Lock()
+	message := a.statusMessage()
+	a.mu.Unlock()
+	a.broadcastMessage(message)
 }
 
 // setControl toggles the local user's consent. Input is only ever injected
@@ -181,6 +187,11 @@ func (a *agent) setControl(enabled bool) {
 	a.mu.Unlock()
 	if was != enabled {
 		log.Printf("リモート操作の許可: %v", enabled)
+		if was && !enabled {
+			// 同意OFF遷移を明示通知し、ページ側grantも全取消させる
+			// （再ONで再承認なしに復活させない）。
+			a.broadcastMessage(map[string]any{"t": "consent-off"})
+		}
 		a.broadcastStatus()
 		updateTray()
 	}
@@ -235,9 +246,9 @@ func (a *agent) releaseInputsLocked() {
 	}
 }
 
-// releaseViewerInputsLocked は指定閲覧者が保持する分だけ解放する。
-// 他閲覧者が同じキー/ボタンを保持していれば物理解放しない。a.mu保持下。
-func (a *agent) releaseViewerInputsLocked(viewer string) {
+// releaseViewerKeysLocked は指定閲覧者が保持するキーだけ解放する。
+// 他閲覧者が同じキーを保持していれば物理解放しない。a.mu保持下。
+func (a *agent) releaseViewerKeysLocked(viewer string) {
 	for code, holders := range a.activeKeys {
 		if !holders[viewer] {
 			continue
@@ -250,6 +261,10 @@ func (a *agent) releaseViewerInputsLocked(viewer string) {
 			}
 		}
 	}
+}
+
+// releaseViewerButtonsLocked は指定閲覧者が保持するボタンだけ解放する。
+func (a *agent) releaseViewerButtonsLocked(viewer string) {
 	for button, holders := range a.activeButtons {
 		if !holders[viewer] {
 			continue
@@ -260,6 +275,21 @@ func (a *agent) releaseViewerInputsLocked(viewer string) {
 			platformMouseButton(button, false)
 		}
 	}
+}
+
+// releaseViewerInputsLocked は指定閲覧者が保持する分だけ解放する。a.mu保持下。
+func (a *agent) releaseViewerInputsLocked(viewer string) {
+	a.releaseViewerKeysLocked(viewer)
+	a.releaseViewerButtonsLocked(viewer)
+}
+
+// scopeLossRelease は再grantでscopeが縮小したとき、解放すべき保持入力を
+// 返す。mouse喪失→ボタン、keyboard/system喪失→キー（Meta等の残留と、
+// 他閲覧者のchord遮断DoSを防ぐ）。
+func scopeLossRelease(old, next grantScopes) (keys, buttons bool) {
+	buttons = old.mouse && !next.mouse
+	keys = (old.keyboard && !next.keyboard) || (old.system && !next.system)
+	return keys, buttons
 }
 
 // heldKeyUnionLocked は保持中キーの和集合。exceptViewer の保持分は除く
@@ -824,7 +854,19 @@ func (a *agent) handleMessage(c *wsConn, raw string) {
 			reason = "expired"
 		} else if !enabled {
 			reason = "control-disabled"
-		} else if _, exists := a.grantedViewers[msg.Viewer]; exists || len(a.grantedViewers) < 4 {
+		} else if old, exists := a.grantedViewers[msg.Viewer]; exists || len(a.grantedViewers) < 4 {
+			// scope縮小時は失われる権限の保持入力を同一ロックで解放する
+			// （Meta/ボタン保持中の縮小で物理押下が残留しないように）。
+			if exists {
+				if keys, buttons := scopeLossRelease(old, scopes); keys || buttons {
+					if keys {
+						a.releaseViewerKeysLocked(msg.Viewer)
+					}
+					if buttons {
+						a.releaseViewerButtonsLocked(msg.Viewer)
+					}
+				}
+			}
 			scopes.expires = now.Add(ttl)
 			a.grantedViewers[msg.Viewer] = scopes
 			ok = true

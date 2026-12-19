@@ -122,6 +122,16 @@ export function parseGrantScopes(list) {
   return g;
 }
 
+// 再grantでscopeが縮小したとき解放すべき保持入力。mouse喪失→ボタン、
+// keyboard/system喪失→キー（Meta等の残留と他閲覧者のchord遮断を防ぐ）。
+export function scopeLossRelease(oldGrant, nextGrant) {
+  return {
+    buttons: Boolean(oldGrant?.mouse && !nextGrant?.mouse),
+    keys: Boolean((oldGrant?.keyboard && !nextGrant?.keyboard)
+      || (oldGrant?.system && !nextGrant?.system)),
+  };
+}
+
 // 押下集合全体に対するシステムショートカット判定。
 // 「入ってきたキー＋既押下修飾キー」だけを見ると、Tab→Alt のように
 // トリガーを後に押す順序で Alt+Tab が成立してしまうため、押下後の

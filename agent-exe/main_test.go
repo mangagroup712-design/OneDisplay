@@ -108,3 +108,33 @@ func TestAuthorizedLockedRejectsOldGeneration(t *testing.T) {
 		t.Error("wrong token must not be authorized")
 	}
 }
+
+func TestScopeLossRelease(t *testing.T) {
+	full := grantScopes{mouse: true, keyboard: true, system: true}
+	if keys, buttons := scopeLossRelease(full, grantScopes{mouse: true, keyboard: true}); !keys || buttons {
+		t.Errorf("system shrink must release keys only: keys=%v buttons=%v", keys, buttons)
+	}
+	if keys, buttons := scopeLossRelease(full, grantScopes{keyboard: true, system: true}); keys || !buttons {
+		t.Errorf("mouse shrink must release buttons only: keys=%v buttons=%v", keys, buttons)
+	}
+	if keys, buttons := scopeLossRelease(full, full); keys || buttons {
+		t.Error("no shrink must release nothing")
+	}
+}
+
+func TestReleaseViewerKeysKeepsOtherHolders(t *testing.T) {
+	a := testAgent()
+	a.activeKeys["MetaLeft"] = map[string]bool{"v1": true}
+	a.activeKeys["KeyA"] = map[string]bool{"v1": true, "v2": true}
+	a.activeButtons[0] = map[string]bool{"v1": true}
+	a.releaseViewerKeysLocked("v1")
+	if _, ok := a.activeKeys["MetaLeft"]; ok {
+		t.Error("sole-held Meta must be released on shrink")
+	}
+	if !a.activeKeys["KeyA"]["v2"] {
+		t.Error("other viewer's held key must remain")
+	}
+	if !a.activeButtons[0]["v1"] {
+		t.Error("key release must not touch buttons")
+	}
+}

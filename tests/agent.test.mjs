@@ -5,6 +5,7 @@ import {
   isSystemChord,
   isSystemKey,
   resolveGrantExpiry,
+  scopeLossRelease,
   mapNormalizedPoint,
   parseGrantScopes,
   monitorAspectMatches,
@@ -190,4 +191,16 @@ test("keysync chord check includes other viewers' held keys (v5)", () => {
     { t: "keysync", codes: ["Tab"] }, new Set(["AltLeft"])), false);
   assert.equal(inputAllowedByScopes(keyboard,
     { t: "keysync", codes: ["KeyA"] }, new Set(["AltLeft"])), true);
+});
+
+test("scope shrink releases lost-scope held inputs only (medium-2)", () => {
+  const full = { mouse: true, keyboard: true, system: true };
+  assert.deepEqual(scopeLossRelease(full, { mouse: true, keyboard: true, system: false }),
+    { keys: true, buttons: false }); // Meta保持中のsystem縮小でキー解放
+  assert.deepEqual(scopeLossRelease(full, { mouse: false, keyboard: true, system: true }),
+    { keys: false, buttons: true });
+  assert.deepEqual(scopeLossRelease(full, full), { keys: false, buttons: false });
+  assert.deepEqual(scopeLossRelease(undefined, full), { keys: false, buttons: false });
+  assert.deepEqual(scopeLossRelease(full, { mouse: false, keyboard: false, system: false }),
+    { keys: true, buttons: true });
 });

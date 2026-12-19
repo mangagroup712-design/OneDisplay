@@ -5,9 +5,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { WebSocketServer, WebSocket } from "ws";
-import { inputAllowedByScopes, isSystemChord, mapNormalizedPoint, originAllowed, parseGrantScopes, parseJsonConfig, resolveControlConsent, resolveGrantExpiry, validateInputMessage, validateRate } from "./core.mjs";
+import { inputAllowedByScopes, isSystemChord, mapNormalizedPoint, originAllowed, parseGrantScopes, parseJsonConfig, resolveControlConsent, resolveGrantExpiry, scopeLossRelease, validateInputMessage, validateRate } from "./core.mjs";
 
-const version = "1.4.0";
+const version = "1.4.1";
 import { scanCodeForCode } from "./input-map.mjs";
 
 // Single instance only, on a fixed port. Silently taking the next port when
@@ -90,7 +90,14 @@ function syncTrayControl() {
   controlEnabled = consent.enabled;
   controlExpiresAt = consent.expiresAt;
   if (consent.expired) fs.writeFileSync(controlFile, JSON.stringify({ enable: false }), "utf8");
-  if (wasEnabled && !controlEnabled) releaseAll();
+  if (wasEnabled && !controlEnabled) {
+    releaseAll();
+    // 同意OFF遷移を明示通知し、ページ側grantも全取消させる
+    // （再ONで再承認なしに復活させない）。
+    for (const client of wss?.clients || []) {
+      if (client.isPaired) send(client, { t: "consent-off" });
+    }
+  }
   writeState();
   if (wasEnabled !== controlEnabled) sendStateToAll();
 }
@@ -135,8 +142,8 @@ function releaseInputs() {
   }
 }
 
-// 指定閲覧者が保持する分だけ解放する（他閲覧者の保持は残す）。
-function releaseViewerInputs(viewer) {
+// 指定閲覧者が保持するキーだけ解放する（他閲覧者の保持は残す）。
+function releaseViewerKeys(viewer) {
   for (const [code, holders] of [...activeKeys]) {
     if (!holders.delete(viewer)) continue;
     if (holders.size === 0) {
@@ -147,6 +154,10 @@ function releaseViewerInputs(viewer) {
       } catch {}
     }
   }
+}
+
+// 指定閲覧者が保持するボタンだけ解放する。
+function releaseViewerButtons(viewer) {
   for (const [button, holders] of [...activeButtons]) {
     if (!holders.delete(viewer)) continue;
     if (holders.size === 0) {
@@ -154,6 +165,12 @@ function releaseViewerInputs(viewer) {
       try { if (windows) windows.mouseButton(button, false); } catch {}
     }
   }
+}
+
+// 指定閲覧者が保持する分だけ解放する（他閲覧者の保持は残す）。
+function releaseViewerInputs(viewer) {
+  releaseViewerKeys(viewer);
+  releaseViewerButtons(viewer);
 }
 
 // grant失効を定期スイープし、入力が来なくても失効時点で押下を解放する。
@@ -300,6 +317,11 @@ function startServer() {
         else if (expiresAt === null) reason = "expired";
         else if (!controlEnabled) reason = "control-disabled";
         else if (grantedViewers.has(message.viewer) || grantedViewers.size < 4) {
+          // scope縮小時は失われる権限の保持入力を解放する
+          // （Meta/ボタン保持中の縮小で物理押下が残留しないように）。
+          const loss = scopeLossRelease(grantedViewers.get(message.viewer), scopes);
+          if (loss.keys) releaseViewerKeys(message.viewer);
+          if (loss.buttons) releaseViewerButtons(message.viewer);
           grantedViewers.set(message.viewer, { ...scopes, expiresAt });
           seqByViewer.delete(message.viewer);
           ok = true;

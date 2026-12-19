@@ -42,73 +42,81 @@ function desiredTrack(kind) {
 // true（再ネゴシエーションが必要）。初期化中のpeerへの追加は
 // addViewer側の最終照合に任せる（offer前なので再ネゴシエーション不要）。
 async function reconcilePeerTracks(id, peer) {
-  let added = false;
-  let failed = false;
-  // 音声を先に止める（ブラックアウト時に旧音声が残る時間を最小化）。
-  for (const kind of ["audio", "video"]) {
-    if (!session || session.peers.get(id) !== peer) break;
+  // 音声・映像を並行に差し替える。直列だと応答しない種別・peerの分だけ
+  // 旧音声・旧映像の漏れ窓が伸びる（ブラックアウト対策）。
+  const results = await Promise.all(["audio", "video"].map(async (kind) => {
+    if (!session || session.peers.get(id) !== peer) return {};
     const desired = desiredTrack(kind);
     let sender = peer.getSenders().find((item) => senderKind(item) === kind);
     if (sender) {
       senderKinds.set(sender, kind);
-      if (sender.track !== desired) {
-        try {
-          // replaceTrackが解決しない場合に切替が固まらないよう期限を付ける。
-          await Promise.race([
-            sender.replaceTrack(desired),
-            new Promise((_, reject) => window.setTimeout(
-              () => reject(new Error("replaceTrack timeout")), 3000)),
-          ]);
-        } catch (error) {
-          // 失敗を握りつぶすと旧映像・旧音声が漏れうる。呼び出し側で
-          // 該当peerを切断できるよう失敗を返す。
-          console.warn("トラック差し替え失敗", error);
-          failed = true;
-        }
-      }
-    } else if (desired && !peerMeta.get(peer)?.initializing) {
+      if (sender.track === desired) return {};
       try {
-        sender = peer.addTrack(desired, session.switchTarget ?? stream);
+        // replaceTrackが解決しない場合に切替が固まらないよう期限を付ける。
+        await Promise.race([
+          sender.replaceTrack(desired),
+          new Promise((_, reject) => window.setTimeout(
+            () => reject(new Error("replaceTrack timeout")), 3000)),
+        ]);
+        return {};
       } catch (error) {
-        console.warn("トラック追加失敗", error);
-        failed = true;
-        continue;
-      }
-      senderKinds.set(sender, kind);
-      added = true;
-      try {
-        const parameters = sender.getParameters();
-        parameters.encodings = parameters.encodings?.length ? parameters.encodings : [{}];
-        if (kind === "video") {
-          parameters.encodings[0].maxBitrate = session.profile.bitrate;
-          parameters.encodings[0].maxFramerate = session.profile.fps;
-        } else {
-          parameters.encodings[0].maxBitrate = 256_000;
-        }
-        await sender.setParameters(parameters);
-      } catch (error) {
-        console.warn(`${kind}の配信設定を適用できませんでした。`, error);
+        // 失敗を握りつぶすと旧映像・旧音声が漏れうる。呼び出し側で
+        // 該当peerを即切断できるよう失敗を返す。
+        console.warn("トラック差し替え失敗", error);
+        return { failed: true };
       }
     }
-  }
-  return { added, failed };
+    if (!desired || peerMeta.get(peer)?.initializing) return {};
+    try {
+      sender = peer.addTrack(desired, session.switchTarget ?? stream);
+    } catch (error) {
+      console.warn("トラック追加失敗", error);
+      return { failed: true };
+    }
+    senderKinds.set(sender, kind);
+    try {
+      const parameters = sender.getParameters();
+      parameters.encodings = parameters.encodings?.length ? parameters.encodings : [{}];
+      if (kind === "video") {
+        parameters.encodings[0].maxBitrate = session.profile.bitrate;
+        parameters.encodings[0].maxFramerate = session.profile.fps;
+      } else {
+        parameters.encodings[0].maxBitrate = 256_000;
+      }
+      await Promise.race([
+        sender.setParameters(parameters),
+        new Promise((_, reject) => window.setTimeout(
+          () => reject(new Error("setParameters timeout")), 3000)),
+      ]);
+    } catch (error) {
+      console.warn(`${kind}の配信設定を適用できませんでした。`, error);
+    }
+    return { added: true };
+  }));
+  return {
+    added: results.some((r) => r.added),
+    failed: results.some((r) => r.failed),
+  };
 }
 
 async function reconcileAllPeers(current) {
+  // 全peerを並行に照合する。応答しないpeerがいても後続の音声停止・
+  // 映像停止が遅れず、失敗peerは全台照合を待たず即切断する。
+  // 漏れ窓は最悪でも1種別分のタイムアウト（3秒）以内に収まる。
   const addedIds = [];
-  const failedIds = [];
-  for (const [id, peer] of [...current.peers]) {
-    if (session !== current || current.peers.get(id) !== peer) continue;
+  let anyFailed = false;
+  await Promise.all([...current.peers].map(async ([id, peer]) => {
+    if (session !== current || current.peers.get(id) !== peer) return;
     const result = await reconcilePeerTracks(id, peer);
     if (result.added) addedIds.push(id);
-    if (result.failed) failedIds.push(id);
-  }
-  // 差し替えに失敗したpeerは旧映像・旧音声を送り続ける恐れがあるため
-  // 切断する（ブラックアウトの漏れ防止を優先）。
-  for (const id of failedIds) {
-    if (session === current && current.peers.has(id)) removeViewer(id);
-  }
-  if (failedIds.length && session === current) {
+    if (result.failed) {
+      anyFailed = true;
+      // 差し替えに失敗したpeerは旧映像・旧音声を送り続ける恐れがある
+      // ため即切断する（ブラックアウトの漏れ防止を優先）。
+      if (session === current && current.peers.get(id) === peer) removeViewer(id);
+    }
+  }));
+  if (anyFailed && session === current) {
     showBanner("一部の閲覧端末で映像の切り替えに失敗したため、その接続を切断しました。");
   }
   return addedIds;
@@ -197,7 +205,17 @@ function expireGrants() {
 
 function setAgentStatus(state, detail) {
   if (!session) return;
+  const previousState = session.agentState;
   session.agentState = state;
+  // トレイ（エージェント同意）OFFへの遷移では既存grantを全取消する。
+  // 再度ONにしても再承認なしに操作が自動復活しないようにする
+  // （共有ページ側スイッチOFF・panicと揃える）。同意OFF中に新規承認
+  // された分は、ON遷移時の登録で開始する（復活ではない）。
+  if (previousState === "connected" && state === "control-disabled"
+    && session.grants.size) {
+    revokeAll();
+    showBanner("エージェント側の操作許可がOFFになったため、操作許可を取り消しました。再開には再承認が必要です。", "ok");
+  }
   session.agentConnected = state === "connected";
   // エージェントが一時的に切れても承認は取り消さない。入力だけ止め、
   // 復帰したら未失効の承認だけを残りTTLで再登録して自動で再開する。
@@ -266,7 +284,10 @@ function connectAgent() {
         session.agentKind = message.kind === "exe" ? "exe版" : message.kind === "node" ? "Node版" : "";
         // scope分離に対応しない旧エージェントでは権限分離が無効化され
         // うるため、操作許可を無効化する（既存許可も取り消す）。
-        session.agentScopesCapable = message.caps?.scopes === true;
+        // scopes対応でもgrantTtl（期限管理）未対応の中間版では延長・
+        // 取消不全が残るため、両方そろって初めて対応版とみなす。
+        session.agentScopesCapable = message.caps?.scopes === true
+          && message.caps?.grantTtl === true;
         if (!session.agentScopesCapable) {
           if (session.grants.size) revokeAll();
           showBanner("接続中のエージェントは古いバージョンのため、リモート操作を許可できません。OneDisplayAgent.exeを最新版に更新してください。");
@@ -294,6 +315,13 @@ function connectAgent() {
       } else if (message.t === "displays") {
         session.displays = Array.isArray(message.list) ? message.list : [];
         updateAgentDisplayUi();
+      } else if (message.t === "consent-off") {
+        // 同意OFF遷移の明示通知。status遷移の取りこぼしがあっても
+        // grantを保持したまま再ONで復活させない。
+        if (session.grants.size) {
+          revokeAll();
+          showBanner("エージェント側の操作許可がOFFになったため、操作許可を取り消しました。再開には再承認が必要です。", "ok");
+        }
       } else if (message.t === "panic") {
         // 緊急停止後は再承認必須（許可を保持したまま再ONで復活させない）。
         revokeAll();
@@ -304,7 +332,8 @@ function connectAgent() {
         if (message.gen != null && grant.gen !== message.gen) return;
         // エージェント側で記録されなかった許可をフロントだけ保持しない。
         if (message.reason === "control-disabled") {
-          // トレイ許可後に setAgentStatus が残りTTLで再登録する。
+          // 同意OFF中の新規承認分。トレイON後に setAgentStatus が
+          // 残りTTLで登録する（OFF遷移で取消済みの旧grantは戻らない）。
         } else if (message.reason === "limit") {
           revokeViewer(message.viewer);
           showBanner("操作許可の上限（4台）に達したため、許可を取り消しました。");

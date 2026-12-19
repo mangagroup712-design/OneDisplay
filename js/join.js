@@ -1,5 +1,5 @@
 import { RTC_CONFIG, tuneSdp, api } from "./rtc.js";
-import { createWheelCoalescer, normalizeWheelDelta, normalizedVideoPoint } from "./control.js";
+import { createWheelCoalescer, fullscreenToggleAction, iosFullscreenWatchAction, isReleaseOnlyInput, normalizeWheelDelta, normalizedVideoPoint, shouldSendInputWhileBlocked } from "./control.js";
 
 const $ = (id) => document.getElementById(id);
 const banner = $("banner");
@@ -20,6 +20,9 @@ let joining = false;
 let blackoutActive = false;
 // 全画面中は閲覧専用。入力送信を止め、解放系だけ通す（2026-12-19仕様）。
 let fullscreenActive = false;
+let iosFullscreenWatchTimer = 0;
+let keyboardInputFocused = false;
+let restoreKeyboardFocus = false;
 const pressedPhysicalKeys = new Set();
 // 解放世代。releaseAllInputs のたびに進め、古い長押しタイマーの
 // down送信を無効化する。
@@ -117,16 +120,15 @@ let heldButtons = 0;
 function sendInput(message, channel = "reliable") {
   if (!controlGranted) return;
   // H4権限分離（最終判定はエージェント側。ここは無駄送信の抑止）。
-  const releaseOnly = message.t === "up" || (message.t === "key" && !message.down)
-    || (message.t === "keysync" && message.codes.length === 0);
+  const releaseOnly = isReleaseOnlyInput(message);
   if (!releaseOnly) {
     if (["move", "down", "wheel"].includes(message.t) && !controlScopes.has("mouse")) return;
     if ((message.t === "key" || message.t === "text" || message.t === "keysync") && !controlScopes.has("keyboard")) return;
   }
   // ブラックアウト中は新規入力を止める（解放系だけ通す）。
-  if (blackoutActive && !releaseOnly) return;
+  if (!shouldSendInputWhileBlocked(blackoutActive, message)) return;
   // 全画面中は閲覧専用。新規入力は送らず、解放系だけ通す。
-  if (fullscreenActive && !releaseOnly) return;
+  if (!shouldSendInputWhileBlocked(fullscreenActive, message)) return;
   if (message.t === "down") heldButtons++;
   else if (message.t === "up") heldButtons = Math.max(0, heldButtons - 1);
   sendOnChannel(channel, message);
@@ -373,6 +375,8 @@ function receiveControlMessage(raw) {
     blackoutActive = Boolean(message.on);
     if (blackoutActive) releaseAllInputs();
     $("blackout").classList.toggle("hidden", !message.on);
+    // 全画面でも映像自体を隠す（文言は出さない）。オーバーレイと二重化。
+    viewerPanel.classList.toggle("blackout-active", blackoutActive);
   } else if (message.t === "ping") {
     sendOnChannel("ctrl", { t: "pong", ts: message.ts });
   }
@@ -387,7 +391,16 @@ function setFullscreenActive(active) {
     // 入る時点（および出る時点）で押下中のキー・ボタンをすべて解放する。
     // 解放系はsendInputの全画面ガードを通過する。
     releaseAllInputs();
-    if (active) { $("keyboard-input")?.blur(); document.activeElement?.blur?.(); }
+    if (active) {
+      restoreKeyboardFocus = keyboardInputFocused;
+      $("keyboard-input")?.blur();
+      document.activeElement?.blur?.();
+    } else if (restoreKeyboardFocus && controlGranted) {
+      restoreKeyboardFocus = false;
+      $("keyboard-input")?.focus();
+    } else {
+      restoreKeyboardFocus = false;
+    }
   }
 }
 
@@ -395,6 +408,10 @@ function updateFullscreenUi() {
   // iOSのvideo全画面はdocument.fullscreenElementに出ないため両方見る。
   const isFullscreen = document.fullscreenElement === viewerPanel
     || Boolean(video.webkitDisplayingFullscreen);
+  if (isFullscreen) {
+    window.clearTimeout(iosFullscreenWatchTimer);
+    iosFullscreenWatchTimer = 0;
+  }
   setFullscreenActive(isFullscreen);
 }
 
@@ -939,16 +956,17 @@ function updateStats() {
 function attemptPlay() {
   if (!userUnmuted) video.muted = true;
   const promise = video.play();
-  if (promise) {
-    promise.then(() => {
-      $("play-overlay").classList.add("hidden");
-      clearBanner();
-    }).catch((error) => {
-      if (error?.name === "AbortError") return;
-      if (!video.paused) return;
-      $("play-overlay").classList.remove("hidden");
-    });
-  }
+  if (!promise) return Promise.resolve(!video.paused);
+  return promise.then(() => {
+    $("play-overlay").classList.add("hidden");
+    clearBanner();
+    return true;
+  }).catch((error) => {
+    if (error?.name === "AbortError") return !video.paused;
+    if (!video.paused) return true;
+    $("play-overlay").classList.remove("hidden");
+    return false;
+  });
 }
 
 async function join() {
@@ -1111,8 +1129,10 @@ function leave(notify = true) {
   } else if (video.webkitDisplayingFullscreen) {
     video.webkitExitFullscreen?.();
   }
-  fullscreenActive = false;
-  document.querySelector(".page")?.classList.remove("fullscreen-active");
+  window.clearTimeout(iosFullscreenWatchTimer);
+  iosFullscreenWatchTimer = 0;
+  restoreKeyboardFocus = false;
+  setFullscreenActive(false);
   window.clearInterval(statsTimer);
   statsTimer = 0;
   releaseAllInputs();
@@ -1121,6 +1141,7 @@ function leave(notify = true) {
   setControlGranted(false);
   blackoutActive = false;
   $("blackout").classList.add("hidden");
+  viewerPanel.classList.remove("blackout-active");
   setZoom(1);
   setControlButton(false);
   $("pin-input").value = "";
@@ -1256,37 +1277,86 @@ video.addEventListener("canplay", () => {
 });
 video.addEventListener("playing", () => $("play-overlay").classList.add("hidden"));
 
+// iOSにはEscキーがないため、終了案内の文言を端末に合わせる。
+if (/iPhone|iPad|iPod/.test(navigator.userAgent)
+  || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)) {
+  $("fs-hint").textContent = "全画面中は閲覧専用です（操作は全画面を出てから）。終了はシステムジェスチャ、または標準コントロールで行ってください。";
+}
+$("keyboard-input").addEventListener("focus", () => { keyboardInputFocused = true; });
+$("keyboard-input").addEventListener("blur", (event) => {
+  // 全画面ボタンへフォーカスが移っただけなら、終了時の復帰対象として残す。
+  if (event.relatedTarget?.id !== "fs-btn") keyboardInputFocused = false;
+});
+
+function watchFullscreenEntry(startedAt = Date.now()) {
+  window.clearTimeout(iosFullscreenWatchTimer);
+  iosFullscreenWatchTimer = window.setTimeout(() => {
+    const action = iosFullscreenWatchAction({
+      displaying: Boolean(video.webkitDisplayingFullscreen || document.fullscreenElement),
+      elapsedMs: Date.now() - startedAt,
+    });
+    if (action === "entered") {
+      iosFullscreenWatchTimer = 0;
+      setFullscreenActive(true);
+    } else if (action === "give-up") {
+      iosFullscreenWatchTimer = 0;
+      setFullscreenActive(false);
+    } else {
+      // 開始待ちの間はガードと無UI表示を維持したまま再確認する。
+      watchFullscreenEntry(startedAt);
+    }
+  }, 250);
+}
+
 $("fs-btn").addEventListener("click", async () => {
   try {
-    if (fullscreenActive || document.fullscreenElement === viewerPanel || video.webkitDisplayingFullscreen) {
+    const actual = document.fullscreenElement === viewerPanel
+      || Boolean(video.webkitDisplayingFullscreen);
+    const action = fullscreenToggleAction({ active: fullscreenActive, actual });
+    if (action === "exit") {
       releaseAllInputs();
       if (document.fullscreenElement) await document.exitFullscreen();
       else if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen?.();
       return;
+    }
+    if (action === "reset") {
+      // ガードだけ残った状態からの復旧。再読み込みなしで戻せる。
+      window.clearTimeout(iosFullscreenWatchTimer);
+      iosFullscreenWatchTimer = 0;
+      setFullscreenActive(false);
+      return;
+    }
+    // 再生がブロックされたまま全画面に入ると黒画面のみになるため、
+    // 先に再生を試み、失敗したら全画面へ入らない。
+    if (connection && video.paused && !$("play-overlay").classList.contains("hidden")) {
+      const playing = await attemptPlay();
+      if (!playing || video.paused) {
+        showBanner("再生がブロックされています。画面をタップして再生してから全画面にしてください。");
+        return;
+      }
     }
     // 入る前に押下中を解放し、遷移中も入力が漏れないよう先にガードを立てる。
     // Escはロックしない（キーボードロックAPIは使わない）。
     setFullscreenActive(true);
     try {
       if (viewerPanel.requestFullscreen) {
+        // 遷移が保留・失敗したままガードだけ残らないよう見張る。
+        watchFullscreenEntry();
         await viewerPanel.requestFullscreen();
       } else if (video.webkitEnterFullscreen) {
         // iPhone Safariは要素の全画面に非対応。videoのネイティブ全画面を使う。
         // この場合だけOS標準コントロールが一時表示される（消せない）。
         video.webkitEnterFullscreen();
-        // 入れなかった場合にガードと無UI表示が残らないよう戻す。
-        window.setTimeout(() => {
-          if (!video.webkitDisplayingFullscreen && !document.fullscreenElement) setFullscreenActive(false);
-        }, 1000);
+        watchFullscreenEntry();
       } else if (video.webkitEnterFullScreen) {
         video.webkitEnterFullScreen();
-        window.setTimeout(() => {
-          if (!video.webkitDisplayingFullscreen && !document.fullscreenElement) setFullscreenActive(false);
-        }, 1000);
+        watchFullscreenEntry();
       } else {
         throw new Error("このブラウザーは全画面表示に対応していません。");
       }
     } catch (error) {
+      window.clearTimeout(iosFullscreenWatchTimer);
+      iosFullscreenWatchTimer = 0;
       setFullscreenActive(false);
       throw error;
     }
@@ -1295,10 +1365,26 @@ $("fs-btn").addEventListener("click", async () => {
   }
 });
 document.addEventListener("fullscreenchange", updateFullscreenUi);
+// ガードだけ残った状態（実全画面でない）ではEscでも復旧できるようにする。
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || !fullscreenActive) return;
+  if (document.fullscreenElement === viewerPanel || video.webkitDisplayingFullscreen) return;
+  window.clearTimeout(iosFullscreenWatchTimer);
+  iosFullscreenWatchTimer = 0;
+  setFullscreenActive(false);
+});
 document.addEventListener("fullscreenerror", () => setFullscreenActive(false));
 // iOS video全画面の開始・終了（終了はシステムジェスチャ／標準コントロール）。
-video.addEventListener("webkitbeginfullscreen", () => setFullscreenActive(true));
-video.addEventListener("webkitendfullscreen", () => setFullscreenActive(false));
+video.addEventListener("webkitbeginfullscreen", () => {
+  window.clearTimeout(iosFullscreenWatchTimer);
+  iosFullscreenWatchTimer = 0;
+  setFullscreenActive(true);
+});
+video.addEventListener("webkitendfullscreen", () => {
+  window.clearTimeout(iosFullscreenWatchTimer);
+  iosFullscreenWatchTimer = 0;
+  setFullscreenActive(false);
+});
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") requestWakeLock();
   else {

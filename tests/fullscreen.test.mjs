@@ -1,6 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import {
+  fullscreenToggleAction,
+  iosFullscreenWatchAction,
+  isReleaseOnlyInput,
+  shouldSendInputWhileBlocked,
+} from "../js/control.js";
 
 const joinJs = readFileSync(new URL("../js/join.js", import.meta.url), "utf8");
 const joinHtml = readFileSync(new URL("../join.html", import.meta.url), "utf8");
@@ -8,7 +14,8 @@ const css = readFileSync(new URL("../css/main.css", import.meta.url), "utf8");
 const sw = readFileSync(new URL("../sw.js", import.meta.url), "utf8");
 
 test("fullscreen is view-only: sendInput blocks new input, release passes", () => {
-  assert.match(joinJs, /if \(fullscreenActive && !releaseOnly\) return;/);
+  assert.match(joinJs, /shouldSendInputWhileBlocked\(fullscreenActive, message\)/);
+  assert.match(joinJs, /shouldSendInputWhileBlocked\(blackoutActive, message\)/);
   // keysync heartbeat stops in fullscreen; empty-keysync release goes via releaseAllInputs.
   assert.match(joinJs, /if \(!controlGranted \|\| fullscreenActive\) return;\s*\n\s*sendInput\(\{ t: "keysync"/);
   assert.match(joinJs, /function queueWheel\(dx, dy, point\) \{\s*\n\s*if \(!controlGranted \|\| !point \|\| fullscreenActive\) return;/);
@@ -46,10 +53,14 @@ test("exit hint is on the normal screen only; cursor button is gone", () => {
   // the hide selectors must not be conditioned on those state classes.
   const block = css.slice(css.indexOf("全画面は完全無UI"));
   for (const sel of [".viewer-status", "#special-keybar", "#touchpad", ".viewer-toolbar",
-    "#keyboard-input", ".play-overlay", ".blackout", "#fs-hint", "#control-status"]) {
+    "#keyboard-input", ".play-overlay", "#fs-hint", "#control-status"]) {
     assert.ok(block.includes(sel), `fullscreen hides ${sel}`);
   }
-  assert.doesNotMatch(block, /control-granted|blackout-active|unmuted/);
+  assert.doesNotMatch(block, /control-granted|unmuted/);
+  // Blackout still hides the video in fullscreen, without any text.
+  assert.match(block, /\.blackout:not\(\.hidden\) \{[^}]*color: transparent/);
+  assert.match(block, /blackout-active \.screen-view \{ visibility: hidden; \}/);
+  assert.doesNotMatch(block, /\.blackout \{ display: none/);
   assert.match(block, /object-fit: contain/);
   assert.match(block, /background: #000/);
   assert.match(block, /cursor: none !important/);
@@ -62,5 +73,69 @@ test("fonts are Georgia headings and system sans body, no webfonts", () => {
 });
 
 test("service worker version bumped for the new shell", () => {
-  assert.match(sw, /const VERSION = "v40";/);
+  assert.match(sw, /const VERSION = "v41";/);
+});
+
+// --- Behavioural tests for the pure fullscreen decisions (not regex-only) ---
+
+test("blocked input: only release messages pass in fullscreen/blackout", () => {
+  const blocked = [
+    { t: "down", btn: 0, x: 0.5, y: 0.5 },
+    { t: "move", x: 0.5, y: 0.5, seq: 1 },
+    { t: "wheel", dx: 0, dy: 100, x: 0.5, y: 0.5 },
+    { t: "key", code: "KeyA", down: true },
+    { t: "text", s: "a" },
+    { t: "keysync", codes: ["KeyA"] },
+  ];
+  const release = [
+    { t: "up", btn: 0, x: 0.5, y: 0.5 },
+    { t: "key", code: "KeyA", down: false },
+    { t: "keysync", codes: [] },
+  ];
+  for (const message of blocked) {
+    assert.equal(isReleaseOnlyInput(message), false, JSON.stringify(message));
+    assert.equal(shouldSendInputWhileBlocked(true, message), false);
+    assert.equal(shouldSendInputWhileBlocked(false, message), true);
+  }
+  for (const message of release) {
+    assert.equal(isReleaseOnlyInput(message), true, JSON.stringify(message));
+    assert.equal(shouldSendInputWhileBlocked(true, message), true);
+  }
+  assert.equal(isReleaseOnlyInput(null), false);
+  assert.equal(shouldSendInputWhileBlocked(true, null), false);
+});
+
+test("fullscreen toggle recovers from guard-only stuck state", () => {
+  assert.equal(fullscreenToggleAction({ active: false, actual: false }), "enter");
+  assert.equal(fullscreenToggleAction({ active: true, actual: true }), "exit");
+  assert.equal(fullscreenToggleAction({ active: false, actual: true }), "exit");
+  // Guard set but transition never completed: fs-btn must reset, not no-op.
+  assert.equal(fullscreenToggleAction({ active: true, actual: false }), "reset");
+  assert.match(joinJs, /fullscreenToggleAction\(\{ active: fullscreenActive, actual \}\)/);
+  assert.match(joinJs, /action === "reset"[\s\S]{0,300}setFullscreenActive\(false\)/);
+});
+
+test("iOS fullscreen watch keeps guard while start is pending", () => {
+  assert.equal(iosFullscreenWatchAction({ displaying: true, elapsedMs: 6000 }), "entered");
+  assert.equal(iosFullscreenWatchAction({ displaying: false, elapsedMs: 1000 }), "wait");
+  assert.equal(iosFullscreenWatchAction({ displaying: false, elapsedMs: 4999 }), "wait");
+  assert.equal(iosFullscreenWatchAction({ displaying: false, elapsedMs: 5000 }), "give-up");
+  assert.doesNotMatch(joinJs, /setTimeout\(\(\) => \{\s*if \(!video\.webkitDisplayingFullscreen/);
+});
+
+test("blackout hides video in fullscreen and leave resets fs label", () => {
+  assert.match(joinJs, /viewerPanel\.classList\.toggle\("blackout-active", blackoutActive\)/);
+  assert.match(joinJs, /viewerPanel\.classList\.remove\("blackout-active"\)/);
+  // leave() goes through setFullscreenActive(false), which resets the label.
+  const leaveBody = joinJs.slice(joinJs.indexOf("function leave("), joinJs.indexOf("function leave(") + 900);
+  assert.match(leaveBody, /setFullscreenActive\(false\)/);
+  assert.doesNotMatch(leaveBody, /fullscreenActive = false;/);
+});
+
+test("paused playback does not enter fullscreen; focus and hint handled", () => {
+  assert.match(joinJs, /video\.paused && !\$\("play-overlay"\)\.classList\.contains\("hidden"\)/);
+  assert.match(joinJs, /restoreKeyboardFocus = keyboardInputFocused/);
+  assert.match(joinJs, /restoreKeyboardFocus && controlGranted[\s\S]{0,120}keyboard-input.*focus/);
+  assert.match(joinJs, /iPhone\|iPad\|iPod/);
+  assert.match(css, /\.section-title \{[^}]*font-family: var\(--font-serif\)/);
 });

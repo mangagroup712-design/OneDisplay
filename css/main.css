@@ -85,7 +85,7 @@ body {
 .hint { margin: 0; color: var(--ink-soft); font-size: var(--text-s); line-height: 1.5; }
 .transfer-header { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--space-4); }
 .back-link { display: inline-flex; align-items: center; min-height: var(--tap); padding: 0 var(--space-2); color: var(--brand); font-size: var(--text-s); }
-.section-title { margin: var(--space-2) 0 0; color: var(--brand); font-size: .95rem; }
+.section-title { margin: var(--space-2) 0 0; color: var(--brand); font-family: var(--font-serif); font-size: .95rem; }
 
 /* フォームのカード面。見出し・説明文とカード外枠の左端を揃える。 */
 .form-shell { width: min(640px, 100%); display: grid; gap: var(--space-3); animation: rise .9s .12s ease both; }
@@ -362,7 +362,6 @@ button:disabled:hover { transform: none; }
 #viewer-panel:fullscreen .viewer-toolbar,
 #viewer-panel:fullscreen #keyboard-input,
 #viewer-panel:fullscreen .play-overlay,
-#viewer-panel:fullscreen .blackout,
 #viewer-panel:fullscreen #fs-hint,
 .page.viewer-active.fullscreen-active #fs-hint,
 .page.viewer-active.fullscreen-active .viewer-status,
@@ -372,8 +371,13 @@ button:disabled:hover { transform: none; }
 .page.viewer-active.fullscreen-active #control-status,
 .page.viewer-active.fullscreen-active .viewer-toolbar,
 .page.viewer-active.fullscreen-active #keyboard-input,
-.page.viewer-active.fullscreen-active .play-overlay,
-.page.viewer-active.fullscreen-active .blackout { display: none !important; }
+.page.viewer-active.fullscreen-active .play-overlay { display: none !important; }
+/* ブラックアウトは全画面でも映像を隠す。ただし文言は出さない。 */
+#viewer-panel:fullscreen .blackout:not(.hidden),
+.page.viewer-active.fullscreen-active .blackout:not(.hidden) {
+  display: grid !important; background: #000; color: transparent;
+}
+#viewer-panel.blackout-active .screen-view { visibility: hidden; }
 #viewer-panel:fullscreen .screen-stage,
 .page.viewer-active.fullscreen-active .screen-stage {
   width: 100%; height: 100%; min-height: 0; margin: 0; padding: 0;

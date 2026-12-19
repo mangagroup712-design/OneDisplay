@@ -161,3 +161,30 @@ export function createWheelCoalescer(flush, schedule) {
     clear() { pending = null; },
   };
 }
+
+// 全画面（閲覧専用）とブラックアウトで通すのは解放系だけ。
+// 押下・移動・文字などの新規入力は送らない。
+export function isReleaseOnlyInput(message) {
+  if (!message || typeof message !== "object") return false;
+  return message.t === "up"
+    || (message.t === "key" && !message.down)
+    || (message.t === "keysync" && Array.isArray(message.codes) && message.codes.length === 0);
+}
+
+export function shouldSendInputWhileBlocked(blocked, message) {
+  return !blocked || isReleaseOnlyInput(message);
+}
+
+// 全画面ボタンの遷移判定。ガードだけ立って実全画面でない状態
+// （遷移失敗・保留）からは reset で必ず復旧できるようにする。
+export function fullscreenToggleAction({ active, actual }) {
+  if (actual) return "exit";
+  return active ? "reset" : "enter";
+}
+
+// iOS video全画面の開始待ち判定。開始が遅れても遷移中にガードを
+// 外さず、表示が始まるか上限時間まで待つ。
+export function iosFullscreenWatchAction({ displaying, elapsedMs, timeoutMs = 5000 }) {
+  if (displaying) return "entered";
+  return elapsedMs >= timeoutMs ? "give-up" : "wait";
+}

@@ -4,8 +4,8 @@
   "description": "Wi-FiでP2P画面共有するPWA",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#fffdf2",
-  "theme_color": "#f4d878",
+  "background_color": "#fff5eb",
+  "theme_color": "#ffcf9e",
   "icons": [
     {
       "src": "/favicon.ico",

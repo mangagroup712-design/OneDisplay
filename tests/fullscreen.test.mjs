@@ -62,5 +62,5 @@ test("fonts are Georgia headings and system sans body, no webfonts", () => {
 });
 
 test("service worker version bumped for the new shell", () => {
-  assert.match(sw, /const VERSION = "v39";/);
+  assert.match(sw, /const VERSION = "v40";/);
 });

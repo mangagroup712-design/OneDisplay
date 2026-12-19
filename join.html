@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>接続 — OneDisplay</title>
-    <meta name="theme-color" content="#f4d878" />
+    <meta name="theme-color" content="#ffcf9e" />
     <link rel="manifest" href="/manifest.json" />
     <link rel="stylesheet" href="/css/main.css" />
     <script type="module" src="/js/join.js"></script>
@@ -47,7 +47,7 @@
             <div id="screen-stage" class="screen-stage">
               <div class="screen-viewport">
                 <video id="screen" class="screen-view" autoplay playsinline muted></video>
-                <button id="play-overlay" class="play-overlay hidden" type="button">▶ タップして再生</button>
+                <button id="play-overlay" class="play-overlay hidden" type="button"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg><span>タップして再生</span></button>
                 <div id="blackout" class="blackout hidden" role="status">配信を切り替え中…</div>
               </div>
             </div>
@@ -58,18 +58,18 @@
               <button type="button" class="special-key" data-code="AltLeft" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 6h6l4 12h4M5 18h4"/></svg><span>Alt</span></button>
               <button type="button" class="special-key" data-code="MetaLeft" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg><span>Win</span></button>
               <button type="button" class="special-key" data-code="ShiftLeft" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4l7 7h-4v9h-6v-9H5z"/></svg><span>Shift</span></button>
-              <button type="button" class="special-key" data-code="ArrowLeft" data-mode="tap" aria-label="左矢印"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12H5M11 6l-6 6 6 6"/></svg></button>
-              <button type="button" class="special-key" data-code="ArrowUp" data-mode="tap" aria-label="上矢印"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V5M6 11l6-6 6 6"/></svg></button>
-              <button type="button" class="special-key" data-code="ArrowDown" data-mode="tap" aria-label="下矢印"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v15M6 13l6 6 6-6"/></svg></button>
-              <button type="button" class="special-key" data-code="ArrowRight" data-mode="tap" aria-label="右矢印"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6"/></svg></button>
+              <button type="button" class="special-key" data-code="ArrowLeft" data-mode="tap" aria-label="左矢印"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12H5M11 6l-6 6 6 6"/></svg><span>左</span></button>
+              <button type="button" class="special-key" data-code="ArrowUp" data-mode="tap" aria-label="上矢印"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V5M6 11l6-6 6 6"/></svg><span>上</span></button>
+              <button type="button" class="special-key" data-code="ArrowDown" data-mode="tap" aria-label="下矢印"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v15M6 13l6 6 6-6"/></svg><span>下</span></button>
+              <button type="button" class="special-key" data-code="ArrowRight" data-mode="tap" aria-label="右矢印"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6"/></svg><span>右</span></button>
               <button type="button" class="special-key" data-code="Delete" data-mode="tap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5h11v14H9l-5-7z"/><path d="M12 10l5 5M17 10l-5 5"/></svg><span>Del</span></button>
               <button type="button" class="special-key" data-code="Enter" data-mode="tap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6v6H7M12 7l-5 5 5 5"/></svg><span>Enter</span></button>
             </div>
             <div id="touchpad" class="touchpad hidden" role="application" aria-label="タッチパッド（タップ＝クリック、ドラッグ＝カーソル移動、長押ししてドラッグ＝ドラッグ、2本指タップ＝右クリック、2本指スクロール）">
               <span class="touchpad-label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18M12 15v4"/></svg><span>タッチパッド</span></span>
-              <span class="touchpad-center" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18M12 15v4"/></svg><span>TOUCHPAD</span></span>
+              <span class="touchpad-center" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 15h18M12 15v4"/></svg></span>
             </div>
-            <p id="agent-status" class="sr-only" role="status">操作用エージェントの状態を確認しています。</p>
+            <p id="agent-status" class="hint" role="status">操作用エージェントの状態を確認しています。</p>
             <p id="control-status" class="hint" role="status"></p>
             <div class="viewer-toolbar">
               <button class="primary hidden" id="control-request-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="5"/><path d="M12 7v3"/></svg><span>操作リクエスト</span></button>

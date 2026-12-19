@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>共有 — OneDisplay</title>
-    <meta name="theme-color" content="#f4d878" />
+    <meta name="theme-color" content="#ffcf9e" />
     <link rel="manifest" href="/manifest.json" />
     <link rel="stylesheet" href="/css/main.css" />
     <script type="module" src="/js/client.js"></script>
@@ -96,9 +96,9 @@
           <p id="control-dialog-message" class="lede"></p>
           <fieldset class="control-scopes">
             <legend>許可する操作</legend>
-            <label><input type="checkbox" id="scope-mouse" checked /> マウス（移動・クリック・ホイール）</label>
-            <label><input type="checkbox" id="scope-keyboard" checked /> キーボード（キー入力・テキスト）</label>
-            <label><input type="checkbox" id="scope-system" /> システムショートカット（Windowsキー・Alt+Tab等）</label>
+            <label class="check"><input type="checkbox" id="scope-mouse" checked /> マウス（移動・クリック・ホイール）</label>
+            <label class="check"><input type="checkbox" id="scope-keyboard" checked /> キーボード（キー入力・テキスト）</label>
+            <label class="check"><input type="checkbox" id="scope-system" /> システムショートカット（Windowsキー・Alt+Tab等）</label>
             <p class="lede">チェックを外した操作はエージェント側でも拒否されます。許可は30分で失効します。</p>
           </fieldset>
           <div class="dialog-actions">

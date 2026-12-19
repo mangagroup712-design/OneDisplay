@@ -67,13 +67,13 @@ test("exit hint is on the normal screen only; cursor button is gone", () => {
 });
 
 test("fonts are Georgia headings and system sans body, no webfonts", () => {
-  assert.match(css, /font-family: Georgia, "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif JP", serif/);
-  assert.match(css, /font-family: system-ui, "Hiragino Sans", "Yu Gothic", "Noto Sans JP", sans-serif/);
+  assert.match(css, /--font-serif: Georgia, "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif JP", serif;/);
+  assert.match(css, /--font-sans: system-ui, "Hiragino Sans", "Yu Gothic", "Noto Sans JP", sans-serif;/);
   assert.doesNotMatch(css, /Fraunces|Outfit|@import|fonts\.googleapis/);
 });
 
 test("service worker version bumped for the new shell", () => {
-  assert.match(sw, /const VERSION = "v41";/);
+  assert.match(sw, /const VERSION = "v42";/);
 });
 
 // --- Behavioural tests for the pure fullscreen decisions (not regex-only) ---
@@ -138,4 +138,34 @@ test("paused playback does not enter fullscreen; focus and hint handled", () => 
   assert.match(joinJs, /restoreKeyboardFocus && controlGranted[\s\S]{0,120}keyboard-input.*focus/);
   assert.match(joinJs, /iPhone\|iPad\|iPod/);
   assert.match(css, /\.section-title \{[^}]*font-family: var\(--font-serif\)/);
+});
+
+test("banner sits above the viewer panel and stays out of fullscreen", () => {
+  // Normal view: banner is before (above) the viewer panel, visible without
+  // scrolling past the touchpad/toolbar. Fullscreen: no toast by design
+  // (owner spec: fullscreen is video only, no status toast).
+  assert.ok(joinHtml.indexOf('id="banner"') < joinHtml.indexOf('id="viewer-panel"'));
+  const block = css.slice(css.indexOf("全画面は完全無UI"));
+  assert.match(block, /\.fullscreen-active #banner \{ display: none !important; \}/);
+});
+
+test("font tokens are used and no undefined classes remain", () => {
+  assert.match(css, /body \{[^}]*font-family: var\(--font-sans\)/);
+  assert.ok((css.match(/font-family: var\(--font-serif\)/g) || []).length >= 4);
+  assert.doesNotMatch(css, /--text-l:/);
+  const indexHtml = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const clientHtml = readFileSync(new URL("../client.html", import.meta.url), "utf8");
+  assert.doesNotMatch(indexHtml, /home-hero/);
+  assert.doesNotMatch(clientHtml, /room-link/);
+});
+
+test("manifest declares 192/512 icons that exist", () => {
+  const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
+  const sizes = manifest.icons.map((icon) => icon.sizes);
+  assert.ok(sizes.includes("192x192") && sizes.includes("512x512"));
+  // Icon is the existing favicon artwork vectorized to SVG (scalable to
+  // 192/512); the ICO itself is 256x256 and declared as such.
+  const svg = readFileSync(new URL("../icon.svg", import.meta.url), "utf8");
+  assert.match(svg, /viewBox="0 0 256 256"/);
+  assert.ok(manifest.icons.some((i) => i.src === "/favicon.ico" && i.sizes === "256x256"));
 });

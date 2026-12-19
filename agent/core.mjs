@@ -107,10 +107,13 @@ export function monitorAspectMatches(videoWidth, videoHeight, monitor, tolerance
   return Math.abs(videoAspect - monitorAspect) / monitorAspect <= tolerance;
 }
 
-// H4権限分離。未指定（旧ページ）は mouse+keyboard、systemは明示時のみ。
+// H4権限分離。未指定（undefined、旧ページ）のみ mouse+keyboard。
+// 空配列・非配列・未知scopeのみは fail-closed（全て無効）。
+// systemは明示時のみで、キーボード権限を内包する。
 export function parseGrantScopes(list) {
-  if (!Array.isArray(list) || list.length === 0) return { mouse: true, keyboard: true, system: false };
+  if (list === undefined) return { mouse: true, keyboard: true, system: false };
   const g = { mouse: false, keyboard: false, system: false };
+  if (!Array.isArray(list)) return g;
   for (const name of list) {
     if (name === "mouse") g.mouse = true;
     else if (name === "keyboard") g.keyboard = true;
@@ -119,12 +122,25 @@ export function parseGrantScopes(list) {
   return g;
 }
 
+// 押下集合全体に対するシステムショートカット判定。
+// 「入ってきたキー＋既押下修飾キー」だけを見ると、Tab→Alt のように
+// トリガーを後に押す順序で Alt+Tab が成立してしまうため、押下後の
+// 集合（全閲覧者の保持キーの和集合）で評価する。
+export function isSystemChord(keys) {
+  const has = (...codes) => codes.some((code) => keys.has(code));
+  if (has("MetaLeft", "MetaRight", "ContextMenu")) return true;
+  const alt = has("AltLeft", "AltRight");
+  const ctrl = has("ControlLeft", "ControlRight");
+  const shift = has("ShiftLeft", "ShiftRight");
+  if (alt && has("Tab", "F4", "Escape", "Space")) return true;
+  if (ctrl && has("Escape")) return true; // Ctrl+Esc / Ctrl+Shift+Esc
+  if (shift && has("F10")) return true;
+  if (ctrl && alt && has("Delete")) return true;
+  return false;
+}
+
 export function isSystemKey(code, activeKeys) {
-  if (["MetaLeft", "MetaRight", "ContextMenu"].includes(code)) return true;
-  const alt = activeKeys.has("AltLeft") || activeKeys.has("AltRight");
-  if (alt && ["Tab", "F4", "Escape"].includes(code)) return true;
-  const ctrl = activeKeys.has("ControlLeft") || activeKeys.has("ControlRight");
-  return ctrl && alt && code === "Delete";
+  return isSystemChord(new Set([...activeKeys, code]));
 }
 
 // 解放系（up / key up）は権限外でも通し、押下残留を防ぐ。
@@ -133,8 +149,9 @@ export function inputAllowedByScopes(grant, message, activeKeys) {
   if (message.t === "up" || (message.t === "key" && !message.down)
     || (message.t === "keysync" && message.codes.length === 0)) return true;
   if (message.t === "keysync") {
+    // 他閲覧者の保持キーとの合成でもchordが成立しないよう和集合で見る。
     return grant.keyboard === true
-      && message.codes.every((code) => !isSystemKey(code, new Set(message.codes)) || grant.system === true);
+      && (!isSystemChord(new Set([...activeKeys, ...message.codes])) || grant.system === true);
   }
   if (["move", "down", "wheel"].includes(message.t)) return grant.mouse === true;
   if (message.t === "text") return grant.keyboard === true;
@@ -142,6 +159,17 @@ export function inputAllowedByScopes(grant, message, activeKeys) {
     return grant.keyboard === true && (!isSystemKey(message.code, activeKeys) || grant.system === true);
   }
   return false;
+}
+
+export const GRANT_TTL_MS = 30 * 60 * 1000;
+
+// grantの失効時刻。ホストが残りTTL（ttlMs）を渡す場合はそれを上限30分で
+// 採用し、再接続・再送で許可が延長されないようにする。未指定（旧ページ）
+// は30分。0以下・非数は失効済みとして null（記録しない）。
+export function resolveGrantExpiry(ttlMs, now = Date.now()) {
+  if (ttlMs === undefined || ttlMs === null) return now + GRANT_TTL_MS;
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0) return null;
+  return now + Math.min(ttlMs, GRANT_TTL_MS);
 }
 
 // wheel の端数を保持して整数単位へ変換する。細かい delta を毎回

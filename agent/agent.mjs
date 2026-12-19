@@ -5,7 +5,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { WebSocketServer, WebSocket } from "ws";
-import { inputAllowedByScopes, mapNormalizedPoint, originAllowed, parseGrantScopes, parseJsonConfig, resolveControlConsent, validateInputMessage, validateRate } from "./core.mjs";
+import { inputAllowedByScopes, isSystemChord, mapNormalizedPoint, originAllowed, parseGrantScopes, parseJsonConfig, resolveControlConsent, resolveGrantExpiry, validateInputMessage, validateRate } from "./core.mjs";
+
+const version = "1.4.0";
 import { scanCodeForCode } from "./input-map.mjs";
 
 // Single instance only, on a fixed port. Silently taking the next port when
@@ -40,9 +42,19 @@ function rotatePairingCode() {
 }
 rotatePairingCode();
 let targetDisplay = null;
-let activeKeys = new Set();
-let activeButtons = new Set();
+// キー/ボタンごとの保持閲覧者集合。最後の保持者のupでのみ物理解放し、
+// 他閲覧者のupや権限なし閲覧者のupで解放・移動しない。
+let activeKeys = new Map(); // code -> Set<viewer>
+let activeButtons = new Map(); // btn -> Set<viewer>
 const grantedViewers = new Map(); // viewer -> {mouse,keyboard,system,expiresAt}
+
+function heldKeyUnion(exceptViewer = null) {
+  const union = new Set();
+  for (const [code, holders] of activeKeys) {
+    if ([...holders].some((viewer) => viewer !== exceptViewer)) union.add(code);
+  }
+  return union;
+}
 
 
 let windows;
@@ -108,15 +120,50 @@ function send(ws, message) {
 }
 
 function releaseInputs() {
-  for (const key of activeKeys) {
-    const scan = scanCodeForCode(key);
-    if (windows && scan) windows.sendKey(scan, false);
-  }
-  for (const button of activeButtons) {
-    if (windows) windows.mouseButton(button, false);
-  }
+  const keys = [...activeKeys.keys()];
+  const buttons = [...activeButtons.keys()];
   activeKeys.clear();
   activeButtons.clear();
+  for (const key of keys) {
+    try {
+      const scan = scanCodeForCode(key);
+      if (windows && scan) windows.sendKey(scan, false);
+    } catch {}
+  }
+  for (const button of buttons) {
+    try { if (windows) windows.mouseButton(button, false); } catch {}
+  }
+}
+
+// 指定閲覧者が保持する分だけ解放する（他閲覧者の保持は残す）。
+function releaseViewerInputs(viewer) {
+  for (const [code, holders] of [...activeKeys]) {
+    if (!holders.delete(viewer)) continue;
+    if (holders.size === 0) {
+      activeKeys.delete(code);
+      try {
+        const scan = scanCodeForCode(code);
+        if (windows && scan) windows.sendKey(scan, false);
+      } catch {}
+    }
+  }
+  for (const [button, holders] of [...activeButtons]) {
+    if (!holders.delete(viewer)) continue;
+    if (holders.size === 0) {
+      activeButtons.delete(button);
+      try { if (windows) windows.mouseButton(button, false); } catch {}
+    }
+  }
+}
+
+// grant失効を定期スイープし、入力が来なくても失効時点で押下を解放する。
+function sweepExpiredGrants(now = Date.now()) {
+  for (const [viewer, grant] of [...grantedViewers]) {
+    if (grant.expiresAt && now > grant.expiresAt) {
+      grantedViewers.delete(viewer);
+      releaseViewerInputs(viewer);
+    }
+  }
 }
 
 function releaseAll() {
@@ -147,8 +194,12 @@ function startServer() {
       req.on("close", () => {
         if (req._odPending) { req._odPending = false; pendingClients = Math.max(0, pendingClients - 1); }
       });
-      if (!hostAllowed(req)) return done(false, 403, "host rejected");
-      if (!originAllowed(req.headers.origin)) return done(false, 403, "origin rejected");
+      const reject = (status, reason) => {
+        if (req._odPending) { req._odPending = false; pendingClients = Math.max(0, pendingClients - 1); }
+        return done(false, status, reason);
+      };
+      if (!hostAllowed(req)) return reject(403, "host rejected");
+      if (!originAllowed(req.headers.origin)) return reject(403, "origin rejected");
       done(true);
     },
   });
@@ -169,7 +220,7 @@ function startServer() {
     let authenticated = false;
     const rate = { move: [], input: [] };
     const seqByViewer = new Map();
-    send(ws, { t: "hello", kind: "node" });
+    send(ws, { t: "hello", kind: "node", version, caps: { scopes: true, grantTtl: true } });
     ws.on("message", (raw) => {
       try {
       if (raw.length > 4096) return;
@@ -238,54 +289,83 @@ function startServer() {
       if (message.t !== "input" && !validateRate(rate, "input", Date.now())) return;
       if (message.t === "grant") {
         // 同意OFF中は記録しない（ONで旧grantが復活しない）。結果は必ず応答する。
+        // ttlMsはホスト承認からの残り時間。再送で30分へ延長しない。
+        sweepExpiredGrants();
         let ok = false;
         let reason = "";
+        const scopes = parseGrantScopes(message.scopes);
+        const expiresAt = resolveGrantExpiry(message.ttlMs);
         if (typeof message.viewer !== "string" || message.viewer === "") reason = "invalid-viewer";
+        else if (!scopes.mouse && !scopes.keyboard && !scopes.system) reason = "no-scope";
+        else if (expiresAt === null) reason = "expired";
         else if (!controlEnabled) reason = "control-disabled";
         else if (grantedViewers.has(message.viewer) || grantedViewers.size < 4) {
-          grantedViewers.set(message.viewer, { ...parseGrantScopes(message.scopes), expiresAt: Date.now() + 30 * 60 * 1000 });
+          grantedViewers.set(message.viewer, { ...scopes, expiresAt });
           seqByViewer.delete(message.viewer);
           ok = true;
         } else reason = "limit";
-        send(ws, { t: "grant-result", viewer: message.viewer, ok, reason });
+        send(ws, { t: "grant-result", viewer: message.viewer, ok, reason, gen: message.gen ?? null });
         if (!controlEnabled) {
           send(ws, { t: "status", state: "control-disabled", detail: "エージェント側の操作許可がOFFです" });
         }
       } else if (message.t === "revoke") {
-        if (typeof message.viewer === "string" && grantedViewers.delete(message.viewer)) releaseInputs();
-        if (typeof message.viewer === "string") seqByViewer.delete(message.viewer);
+        if (typeof message.viewer === "string") {
+          grantedViewers.delete(message.viewer);
+          releaseViewerInputs(message.viewer);
+          seqByViewer.delete(message.viewer);
+        }
       } else if (message.t === "input") {
-        const grant = grantedViewers.get(message.viewer);
-        if (!controlEnabled || !grant) return;
-        if (grant.expiresAt && Date.now() > grant.expiresAt) { grantedViewers.delete(message.viewer); return; }
         if (!validateInputMessage(message.m)) return;
-        if (!inputAllowedByScopes(grant, message.m, activeKeys)) return;
-        const kind = message.m.t === "move" ? "move" : "input";
-        // 解放系はレート制限で落とさない（キー残留防止）。
+        const viewer = message.viewer;
+        // 解放系はgrant失効・取消後も通す（保持者本人の分だけ解放される
+        // ため悪用できず、押下残留を防げる）。レート制限でも落とさない。
         const releaseOnly = message.m.t === "up" || (message.m.t === "key" && !message.m.down)
           || (message.m.t === "keysync" && message.m.codes.length === 0);
-        if (!releaseOnly && !validateRate(rate, kind, Date.now())) return;
+        let grant = grantedViewers.get(viewer);
+        if (grant?.expiresAt && Date.now() > grant.expiresAt) {
+          grantedViewers.delete(viewer);
+          releaseViewerInputs(viewer);
+          grant = undefined;
+        }
+        if (!releaseOnly) {
+          if (!controlEnabled || !grant) return;
+          if (message.m.t === "keysync") {
+            // keysyncは解放を先に処理するため、ここではkeyboard権限だけ
+            // 見て、chord評価は解放後の和集合で本体側が行う。
+            if (!grant.keyboard) return;
+          } else if (!inputAllowedByScopes(grant, message.m, heldKeyUnion())) return;
+          const kind = message.m.t === "move" ? "move" : "input";
+          if (!validateRate(rate, kind, Date.now())) return;
+        }
         const monitor = targetDisplay || windows?.primaryDisplay?.() || null;
         const desktop = windows?.virtualDesktopBounds();
         if (message.m.t === "move") {
-          const previous = seqByViewer.get(message.viewer) ?? -1;
+          const previous = seqByViewer.get(viewer) ?? -1;
           if (!Number.isSafeInteger(message.m.seq) || message.m.seq <= previous) return;
-          seqByViewer.set(message.viewer, message.m.seq);
+          seqByViewer.set(viewer, message.m.seq);
           const point = mapNormalizedPoint(message.m, desktop, monitor);
           if (point) windows?.moveMouse(point);
         } else if (message.m.t === "down" || message.m.t === "up") {
           if (!Number.isInteger(message.m.btn)) return;
-          const point = mapNormalizedPoint(message.m, desktop, monitor);
-          if (point && windows?.mouseButtonAt) {
-            if (message.m.t === "down") {
-              activeButtons.add(message.m.btn);
-              windows.mouseButtonAt(point, message.m.btn, true);
-            } else if (activeButtons.delete(message.m.btn)) {
-              // 自分が押したボタンだけ解放（ホスト本人の物理ドラッグ保護）。
-              windows.mouseButtonAt(point, message.m.btn, false);
+          const holders = activeButtons.get(message.m.btn) ?? new Set();
+          if (message.m.t === "down") {
+            const point = mapNormalizedPoint(message.m, desktop, monitor);
+            if (!point || !windows?.mouseButtonAt) return;
+            const first = holders.size === 0;
+            holders.add(viewer);
+            activeButtons.set(message.m.btn, holders);
+            // 既に他閲覧者が保持中なら物理downは重ねない。
+            if (first) windows.mouseButtonAt(point, message.m.btn, true);
+            else windows?.moveMouse(point);
+          } else if (holders.delete(viewer)) {
+            // 自分が保持していた分だけ解放。最後の保持者のupでのみ
+            // 物理解放し、保持していない閲覧者のupでは移動もしない。
+            if (holders.size === 0) {
+              activeButtons.delete(message.m.btn);
+              const point = mapNormalizedPoint(message.m, desktop, monitor);
+              if (point && windows?.mouseButtonAt) windows.mouseButtonAt(point, message.m.btn, false);
+              else windows?.mouseButton(message.m.btn, false);
             }
-          } else if (message.m.t === "up" && activeButtons.delete(message.m.btn)) {
-            windows?.mouseButton(message.m.btn, false);
           }
         } else if (message.m.t === "wheel") {
           const point = mapNormalizedPoint(message.m, desktop, monitor);
@@ -296,27 +376,39 @@ function startServer() {
         } else if (message.m.t === "key") {
           const scan = scanCodeForCode(message.m.code);
           if (!scan) return;
+          const holders = activeKeys.get(message.m.code) ?? new Set();
           if (message.m.down) {
-            activeKeys.add(message.m.code);
-            windows?.sendKey(scan, true);
-          } else if (activeKeys.delete(message.m.code)) {
+            const repeat = holders.has(viewer);
+            const first = holders.size === 0;
+            holders.add(viewer);
+            activeKeys.set(message.m.code, holders);
+            // 本人のリピートは通し、他閲覧者の保持への相乗りでは重ねない。
+            if (first || repeat) windows?.sendKey(scan, true);
+          } else if (holders.delete(viewer) && holders.size === 0) {
+            activeKeys.delete(message.m.code);
             windows?.sendKey(scan, false);
           }
         } else if (message.m.t === "keysync") {
-          // 閲覧側の押下集合を正として照合する。keyupを取りこぼしても
-          // 次の同期で残留キーが解放される。
+          // 当該閲覧者の押下集合を正として照合する（他閲覧者の保持は
+          // 触らない）。keyupを取りこぼしても次の同期で解放される。
           const desired = new Set(message.m.codes.filter((code) => scanCodeForCode(code)));
-          for (const code of [...activeKeys]) {
-            if (!desired.has(code)) {
+          for (const [code, holders] of [...activeKeys]) {
+            if (desired.has(code) || !holders.delete(viewer)) continue;
+            if (holders.size === 0) {
               activeKeys.delete(code);
               windows?.sendKey(scanCodeForCode(code), false);
             }
           }
+          // 追加分は解放後の和集合でchord再評価する。成立する場合は
+          // 追加だけ見送る（解放は済んでいる）。
+          if (desired.size && grant && !grant.system
+            && isSystemChord(new Set([...heldKeyUnion(), ...desired]))) return;
           for (const code of desired) {
-            if (!activeKeys.has(code)) {
-              activeKeys.add(code);
-              windows?.sendKey(scanCodeForCode(code), true);
-            }
+            const holders = activeKeys.get(code) ?? new Set();
+            const first = holders.size === 0;
+            holders.add(viewer);
+            activeKeys.set(code, holders);
+            if (first) windows?.sendKey(scanCodeForCode(code), true);
           }
         } else if (message.m.t === "text") {
           windows?.sendUnicode(message.m.s);
@@ -405,6 +497,7 @@ function initializeControlAndTray() {
     });
   }
   setInterval(syncTrayControl, 1000);
+  setInterval(sweepExpiredGrants, 1000);
   setInterval(() => {
     if (process.platform !== "win32") return;
     const control = readJson(controlFile, {});

@@ -11,6 +11,7 @@ Node.js も管理者権限も不要です。
 4. 閲覧側から操作リクエストを送り、共有側で承認する
 
 終了はトレイメニューの「終了」から。緊急停止もトレイメニューにあります。
+起動時にコンソール（CMD）ウィンドウは表示されません（GUIサブシステムビルド）。ログはexeと同じフォルダの `onedisplay-agent.log` に出力されます。
 操作許可は60分で自動的に切れます（環境変数 `ONEDISPLAY_CONTROL_MINUTES` で変更可）。
 起動時から許可状態にする場合は `OneDisplayAgent.exe --allow-control` で起動してください。
 
@@ -28,11 +29,12 @@ Node.js も管理者権限も不要です。
 ## ビルド方法
 
 Go 1.24 以降で、Windows / Linux / macOS のいずれからでもクロスコンパイルできます。
+`-H=windowsgui` は起動時にコンソールウィンドウを表示しないための必須フラグです（外すとCMDウィンドウが一緒に立ち上がります）。
 
 ```powershell
 cd agent-exe
 $env:GOOS = "windows"; $env:GOARCH = "amd64"
-go build -trimpath -ldflags "-s -w" -o OneDisplayAgent.exe .
+go build -trimpath -ldflags "-s -w -H=windowsgui" -o OneDisplayAgent.exe .
 ```
 
 Node.js版エージェント（`agent/`）とプロトコル互換で、どちらを使っても構いません。

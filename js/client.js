@@ -43,15 +43,27 @@ function desiredTrack(kind) {
 // addViewer側の最終照合に任せる（offer前なので再ネゴシエーション不要）。
 async function reconcilePeerTracks(id, peer) {
   let added = false;
-  for (const kind of ["video", "audio"]) {
+  let failed = false;
+  // 音声を先に止める（ブラックアウト時に旧音声が残る時間を最小化）。
+  for (const kind of ["audio", "video"]) {
     if (!session || session.peers.get(id) !== peer) break;
     const desired = desiredTrack(kind);
     let sender = peer.getSenders().find((item) => senderKind(item) === kind);
     if (sender) {
       senderKinds.set(sender, kind);
       if (sender.track !== desired) {
-        try { await sender.replaceTrack(desired); } catch (error) {
+        try {
+          // replaceTrackが解決しない場合に切替が固まらないよう期限を付ける。
+          await Promise.race([
+            sender.replaceTrack(desired),
+            new Promise((_, reject) => window.setTimeout(
+              () => reject(new Error("replaceTrack timeout")), 3000)),
+          ]);
+        } catch (error) {
+          // 失敗を握りつぶすと旧映像・旧音声が漏れうる。呼び出し側で
+          // 該当peerを切断できるよう失敗を返す。
           console.warn("トラック差し替え失敗", error);
+          failed = true;
         }
       }
     } else if (desired && !peerMeta.get(peer)?.initializing) {
@@ -59,6 +71,7 @@ async function reconcilePeerTracks(id, peer) {
         sender = peer.addTrack(desired, session.switchTarget ?? stream);
       } catch (error) {
         console.warn("トラック追加失敗", error);
+        failed = true;
         continue;
       }
       senderKinds.set(sender, kind);
@@ -78,14 +91,25 @@ async function reconcilePeerTracks(id, peer) {
       }
     }
   }
-  return added;
+  return { added, failed };
 }
 
 async function reconcileAllPeers(current) {
   const addedIds = [];
+  const failedIds = [];
   for (const [id, peer] of [...current.peers]) {
     if (session !== current || current.peers.get(id) !== peer) continue;
-    if (await reconcilePeerTracks(id, peer)) addedIds.push(id);
+    const result = await reconcilePeerTracks(id, peer);
+    if (result.added) addedIds.push(id);
+    if (result.failed) failedIds.push(id);
+  }
+  // 差し替えに失敗したpeerは旧映像・旧音声を送り続ける恐れがあるため
+  // 切断する（ブラックアウトの漏れ防止を優先）。
+  for (const id of failedIds) {
+    if (session === current && current.peers.has(id)) removeViewer(id);
+  }
+  if (failedIds.length && session === current) {
+    showBanner("一部の閲覧端末で映像の切り替えに失敗したため、その接続を切断しました。");
   }
   return addedIds;
 }
@@ -145,14 +169,41 @@ function sendPairRequest(code) {
   return true;
 }
 
+const GRANT_TTL_MS = 30 * 60 * 1000;
+
+// grantをエージェントへ登録する。承認からの残りTTLだけを渡し、
+// 再接続・同意再ON・再ペアリングで許可が延長・復活しないようにする。
+function sendGrantToAgent(id) {
+  const grant = session?.grants.get(id);
+  if (!grant) return;
+  const ttlMs = grant.expiresAt - Date.now();
+  if (ttlMs <= 0) {
+    revokeViewer(id, "expired");
+    return;
+  }
+  sendAgent({ t: "grant", viewer: id, scopes: grant.scopes, ttlMs, gen: grant.gen });
+}
+
+function expireGrants() {
+  if (!session) return;
+  const now = Date.now();
+  for (const [id, grant] of [...session.grants]) {
+    if (grant.expiresAt <= now) {
+      revokeViewer(id, "expired");
+      showBanner("操作許可が30分の期限切れで失効しました。再度リクエストしてもらってください。", "ok");
+    }
+  }
+}
+
 function setAgentStatus(state, detail) {
   if (!session) return;
   session.agentState = state;
   session.agentConnected = state === "connected";
   // エージェントが一時的に切れても承認は取り消さない。入力だけ止め、
-  // 復帰したら承認済みの閲覧者をエージェントへ再登録して自動で再開する。
+  // 復帰したら未失効の承認だけを残りTTLで再登録して自動で再開する。
   if (session.agentConnected) {
-    for (const [id, scopes] of session.grants) sendAgent({ t: "grant", viewer: id, scopes });
+    expireGrants();
+    for (const id of [...session.grants.keys()]) sendGrantToAgent(id);
   }
   $("agent-status").textContent = state === "connected"
     ? `ネイティブエージェントに接続済み: ${detail || ""}`
@@ -202,6 +253,7 @@ function connectAgent() {
       session.agentSocketOpen = true;
       session.agentPort = ports[index];
       session.agentHello = false;
+      session.agentScopesCapable = null;
       setAgentStatus("error", "エージェントを確認しています…");
       $("agent-pair-btn").classList.add("hidden");
     };
@@ -212,6 +264,13 @@ function connectAgent() {
       if (message.t === "hello") {
         session.agentHello = true;
         session.agentKind = message.kind === "exe" ? "exe版" : message.kind === "node" ? "Node版" : "";
+        // scope分離に対応しない旧エージェントでは権限分離が無効化され
+        // うるため、操作許可を無効化する（既存許可も取り消す）。
+        session.agentScopesCapable = message.caps?.scopes === true;
+        if (!session.agentScopesCapable) {
+          if (session.grants.size) revokeAll();
+          showBanner("接続中のエージェントは古いバージョンのため、リモート操作を許可できません。OneDisplayAgent.exeを最新版に更新してください。");
+        }
         if (!session.agentPaired) {
           setAgentStatus("error", "ペアリングコードを入力してください");
           $("agent-pair-btn").classList.remove("hidden");
@@ -236,14 +295,27 @@ function connectAgent() {
         session.displays = Array.isArray(message.list) ? message.list : [];
         updateAgentDisplayUi();
       } else if (message.t === "panic") {
+        // 緊急停止後は再承認必須（許可を保持したまま再ONで復活させない）。
+        revokeAll();
         setAgentStatus("control-disabled", "緊急停止");
       } else if (message.t === "grant-result" && !message.ok && session.grants.has(message.viewer)) {
+        // 世代が一致しない古い結果で新しい許可を取り消さない。
+        const grant = session.grants.get(message.viewer);
+        if (message.gen != null && grant.gen !== message.gen) return;
         // エージェント側で記録されなかった許可をフロントだけ保持しない。
-        if (message.reason === "limit") {
+        if (message.reason === "control-disabled") {
+          // トレイ許可後に setAgentStatus が残りTTLで再登録する。
+        } else if (message.reason === "limit") {
           revokeViewer(message.viewer);
           showBanner("操作許可の上限（4台）に達したため、許可を取り消しました。");
+        } else if (message.reason === "expired") {
+          revokeViewer(message.viewer, "expired");
+          showBanner("操作許可が期限切れのため、許可を取り消しました。");
+        } else {
+          // invalid-viewer / no-scope / 未知の理由は救済不能として取消。
+          revokeViewer(message.viewer);
+          showBanner("エージェントが操作許可を記録できなかったため、許可を取り消しました。");
         }
-        // control-disabled はトレイ許可後に setAgentStatus が再登録する。
       }
     };
     socket.onerror = () => {
@@ -259,6 +331,7 @@ function connectAgent() {
       session.agentSocketOpen = false;
       session.agentPaired = false;
       session.agentHello = false;
+      session.agentScopesCapable = null;
       session.agentToken = "";
       $("agent-pair-btn").classList.add("hidden");
       setAgentStatus("error", "接続が切断されました（自動で再接続します）");
@@ -278,6 +351,8 @@ function currentControlBlockReason() {
   if (!session?.pinConfigured) return "no-pin";
   if (!session.controlEnabled) return "disabled";
   if (stream?.getVideoTracks()[0]?.getSettings().displaySurface !== "monitor") return "not-monitor";
+  // scope未対応の旧エージェント接続中は承認自体を止める。
+  if (session.agentHello && session.agentScopesCapable === false) return "agent-outdated";
   return null;
 }
 
@@ -289,7 +364,9 @@ function updateControlChecklist() {
   const list = $("control-checklist");
   if (!list || !session) return;
   const surface = stream?.getVideoTracks()[0]?.getSettings().displaySurface;
-  const agentLine = session.agentConnected
+  const agentLine = session.agentHello && session.agentScopesCapable === false
+    ? "エージェントが古いバージョンです（最新版へ更新が必要）"
+    : session.agentConnected
     ? "エージェント接続・トレイ許可: OK"
     : session.agentPaired
       ? "エージェント接続: OK / トレイの「リモート操作を許可」: 未許可"
@@ -350,7 +427,7 @@ function updateControlUi() {
     : "PINなしのためリモート操作は利用できません。使う場合は共有を停止してPINを設定し直してください。";
   $("control-indicator").classList.toggle("hidden", !session?.grants.size);
   $("control-indicator").textContent = session?.grants.size
-    ? `リモート操作を許可中: ${session.grants.size}台（${[...session.grants.values()].map((scopes) => scopes.map((s) => ({ mouse: "マウス", keyboard: "キー", system: "システム" }[s] || s)).join("+")).join(", ")}）`
+    ? `リモート操作を許可中: ${session.grants.size}台（${[...session.grants.values()].map((grant) => grant.scopes.map((s) => ({ mouse: "マウス", keyboard: "キー", system: "システム" }[s] || s)).join("+")).join(", ")}）`
     : "リモート操作は許可されていません";
   updateControlChecklist();
   updateViewerResolutions();
@@ -385,11 +462,13 @@ function updateViewerResolutions() {
   }
 }
 
-function revokeViewer(id) {
+function revokeViewer(id, reason) {
   if (!session) return;
   session.grants.delete(id);
   session.pendingRequests.delete(id);
-  sendControl(id, { t: "control-revoke" });
+  const info = session.viewerInfo.get(id);
+  if (info) info.keys?.clear();
+  sendControl(id, reason ? { t: "control-revoke", reason } : { t: "control-revoke" });
   sendAgent({ t: "revoke", viewer: id });
   if ($("control-dialog").dataset.viewer === id) $("control-dialog").close();
   updateControlUi();
@@ -443,22 +522,43 @@ function approveControlRequest(approved) {
   }
   const scopes = [];
   if ($("scope-mouse").checked) scopes.push("mouse");
-  if ($("scope-keyboard").checked) scopes.push("keyboard");
+  // systemはキーボード権限を内包する（system単独でも使えるよう正規化）。
+  if ($("scope-keyboard").checked || $("scope-system").checked) scopes.push("keyboard");
   if ($("scope-system").checked) scopes.push("system");
   if (!scopes.length) {
+    // 全scope未チェック承認の連打にもクールダウンを付ける。
+    session.requestCooldownUntil.set(id, Date.now() + 10_000);
     denyControl(id, "user-denied");
     return;
   }
-  session.grants.set(id, scopes);
+  session.grantGen = (session.grantGen ?? 0) + 1;
+  session.grants.set(id, {
+    scopes,
+    expiresAt: Date.now() + GRANT_TTL_MS,
+    gen: session.grantGen,
+  });
   sendControl(id, { t: "control-grant", scopes });
-  sendAgent({ t: "grant", viewer: id, scopes });
+  sendGrantToAgent(id);
   broadcastAgentStatus();
   updateControlUi();
 }
 
+// エージェント側（agent/core.mjs isSystemChord）と同じ判定。
+function isSystemChord(keys) {
+  const has = (...codes) => codes.some((code) => keys.has(code));
+  if (has("MetaLeft", "MetaRight", "ContextMenu")) return true;
+  const alt = has("AltLeft", "AltRight");
+  const ctrl = has("ControlLeft", "ControlRight");
+  const shift = has("ShiftLeft", "ShiftRight");
+  if (alt && has("Tab", "F4", "Escape", "Space")) return true;
+  if (ctrl && has("Escape")) return true;
+  if (shift && has("F10")) return true;
+  return ctrl && alt && has("Delete");
+}
+
 function receiveControlMessage(id, channelName, raw) {
   if (!session) return;
-  const message = parseControlMessage(channelName, raw);
+  let message = parseControlMessage(channelName, raw);
   if (!message) return;
   {
     const state = session.viewerInfo.get(id);
@@ -473,10 +573,45 @@ function receiveControlMessage(id, channelName, raw) {
   if (!peerState) return;
   if (channelName === "input-fast" || channelName === "input-reliable") {
     if (channelName === "input-fast" && !acceptSequence(peerState, message.seq)) return;
-    if (!session.grants.has(id) || !session.agentConnected) return;
+    const grant = session.grants.get(id);
+    if (!grant || !session.agentConnected) return;
+    if (grant.expiresAt <= Date.now()) {
+      revokeViewer(id, "expired");
+      return;
+    }
+    const releaseOnly = message.t === "up" || (message.t === "key" && !message.down)
+      || (message.t === "keysync" && message.codes.length === 0);
     // ブラックアウト中も解放系（up / key up）は通し、押下残留を防ぐ。
-    if (session.blackout && !(message.t === "up" || (message.t === "key" && !message.down)
-      || (message.t === "keysync" && message.codes.length === 0))) return;
+    if (session.blackout && !releaseOnly) return;
+    // 転送前scope照合（多層防御。最終判定はエージェント側）。
+    if (!releaseOnly) {
+      const scopes = new Set(grant.scopes);
+      if (["move", "down", "wheel"].includes(message.t) && !scopes.has("mouse")) return;
+      if (["key", "text", "keysync"].includes(message.t) && !scopes.has("keyboard")) return;
+      if (!scopes.has("system") && (message.t === "key" || message.t === "keysync")) {
+        // 押下後の和集合（跨閲覧者含む）でシステムchordを評価する。
+        const union = new Set();
+        for (const [viewerId, info] of session.viewerInfo) {
+          if (message.t === "keysync" && viewerId === id) continue;
+          for (const code of info.keys ?? []) union.add(code);
+        }
+        if (message.t === "key") union.add(message.code);
+        else for (const code of message.codes) union.add(code);
+        if (isSystemChord(union)) {
+          if (message.t === "key") return;
+          // keysyncは解放分だけ通すため空同期へ落とす。
+          message = { t: "keysync", codes: [] };
+        }
+      }
+    }
+    // 押下集合を追跡する（chord評価と取消時の後始末用）。
+    peerState.keys ??= new Set();
+    if (message.t === "key") {
+      if (message.down) peerState.keys.add(message.code);
+      else peerState.keys.delete(message.code);
+    } else if (message.t === "keysync") {
+      peerState.keys = new Set(message.codes);
+    }
     sendAgent({ t: "input", viewer: id, m: message });
     return;
   }
@@ -631,7 +766,7 @@ async function addViewer(id) {
     fast: peer.createDataChannel("input-fast", { ordered: false, maxRetransmits: 0 }),
   };
   session.channels.set(id, channels);
-  session.viewerInfo.set(id, { viewport: null, caps: null, limits: {} });
+  session.viewerInfo.set(id, { viewport: null, caps: null, limits: {}, keys: new Set() });
   const isCurrent = () => session?.peers.get(id) === peer;
   const meta = {
     candidateCount: 0,
@@ -664,17 +799,26 @@ async function addViewer(id) {
   };
   const armAnswerTimer = (isRestart = false) => {
     window.clearTimeout(meta.answerTimer);
-    meta.answerTimer = window.setTimeout(() => {
+    meta.answerTimer = window.setTimeout(async () => {
       meta.answerTimer = 0;
       if (!isCurrent()) return;
       // answer期限まで「再起動中」とし、期限切れで初めて次を許可する。
       if (isRestart) meta.restarting = false;
-      if (peer.connectionState !== "connected" || peer.signalingState !== "stable") restartIce();
+      if (peer.connectionState === "connected" && peer.signalingState === "stable") return;
+      // 未応答offerが残っていると再起動offerが重なるため、まず
+      // ロールバックしてstableへ戻してから再起動する。
+      if (peer.signalingState !== "stable") {
+        try { await peer.setLocalDescription({ type: "rollback" }); } catch {}
+        if (!isCurrent()) return;
+      }
+      restartIce();
     }, 15_000);
   };
   const restartIce = async () => {
     if (!isCurrent() || meta.restarting) return;
-    if (meta.negotiating) {
+    if (meta.negotiating || peer.signalingState !== "stable") {
+      // 既存offerと重ねない。answer受信（handleAnswer）か期限切れ
+      // ロールバック後に消化する。
       meta.restartNeeded = true;
       return;
     }
@@ -743,16 +887,23 @@ async function addViewer(id) {
   peer.onconnectionstatechange = () => {
     if (!isCurrent()) return;
     if (peer.connectionState === "connected") {
-      meta.iceRestarts = 0;
-      meta.candidateCount = 0;
-      meta.restarting = false;
       window.clearTimeout(meta.disconnectTimer);
-      window.clearTimeout(meta.answerTimer);
-      meta.answerTimer = 0;
       clearBanner();
-      if (meta.renegotiateNeeded && peer.signalingState === "stable") {
-        meta.renegotiateNeeded = false;
-        meta.requestRenegotiation();
+      // 未応答offerがある間（stableでない）は再起動中・answer期限を
+      // 解除しない（connectedだけで解除するとofferが重なる）。
+      if (peer.signalingState === "stable") {
+        meta.iceRestarts = 0;
+        meta.candidateCount = 0;
+        meta.restarting = false;
+        window.clearTimeout(meta.answerTimer);
+        meta.answerTimer = 0;
+        if (meta.restartNeeded) {
+          meta.restartNeeded = false;
+          restartIce();
+        } else if (meta.renegotiateNeeded) {
+          meta.renegotiateNeeded = false;
+          meta.requestRenegotiation();
+        }
       }
     }
     if (peer.connectionState === "closed") removeViewer(id);
@@ -801,8 +952,13 @@ async function addViewer(id) {
   meta.initializing = false;
   // 初期化中に切替が完了/進行していた場合の不一致をoffer前に直す
   // （停止済み黒トラックや旧音声のまま固まらせない）。
-  await reconcilePeerTracks(id, peer);
+  const reconciled = await reconcilePeerTracks(id, peer);
   if (!isCurrent()) return;
+  if (reconciled.failed && session.blackout) {
+    // ブラックアウト中に差し替え失敗したpeerへ旧映像を送らない。
+    removeViewer(id);
+    return;
+  }
 
   meta.negotiating = true;
   try {
@@ -1020,7 +1176,8 @@ async function startInner() {
       events: null,
       pinConfigured: Boolean(pin),
       controlEnabled: false,
-      grants: new Map(), // viewer -> scopes[]（H4権限分離）
+      grants: new Map(), // viewer -> {scopes, expiresAt, gen}（H4権限分離・30分失効）
+      grantGen: 0,
       pendingRequests: new Set(),
       viewerInfo: new Map(),
       channels: new Map(),
@@ -1031,6 +1188,7 @@ async function startInner() {
       blackTrack: null,
       switchTarget: null,
       agentHello: false,
+      agentScopesCapable: null,
       agentConnected: false,
       agentState: "none",
       agentSocket: null,
@@ -1045,6 +1203,7 @@ async function startInner() {
     connectAgent();
     const videoTrack = stream.getVideoTracks()[0];
     session.monitorTimer = window.setInterval(() => {
+      expireGrants();
       if (currentControlBlockReason() === "not-monitor" && session.grants.size) revokeAll();
       updateControlChecklist();
     }, 500);

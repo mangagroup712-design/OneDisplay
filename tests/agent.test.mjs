@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   inputAllowedByScopes,
+  isSystemChord,
   isSystemKey,
+  resolveGrantExpiry,
   mapNormalizedPoint,
   parseGrantScopes,
   monitorAspectMatches,
@@ -129,4 +131,63 @@ test("keysync validation and scope gating", () => {
   assert.equal(inputAllowedByScopes(grant, { t: "keysync", codes: ["MetaLeft"] }, new Set()), false);
   assert.equal(inputAllowedByScopes({ mouse: true, keyboard: false, system: false },
     { t: "keysync", codes: ["KeyA"] }, new Set()), false);
+});
+
+test("system chord is order-independent and covers listed shortcuts (v5)", () => {
+  const keyboard = parseGrantScopes(["keyboard"]);
+  // トリガーを後に押す順序でも成立させない
+  for (const [held, code] of [
+    [["Tab"], "AltLeft"], [["F4"], "AltLeft"], [["Escape"], "AltRight"],
+    [["Delete", "ControlLeft"], "AltLeft"], [["Delete", "AltLeft"], "ControlLeft"],
+    [["KeyR"], "MetaLeft"], [["Escape"], "ControlLeft"],
+    [["Escape", "ControlLeft"], "ShiftLeft"], [["F10"], "ShiftLeft"],
+    [["Space"], "AltLeft"], [["AltLeft"], "Space"],
+  ]) {
+    assert.equal(
+      inputAllowedByScopes(keyboard, { t: "key", code, down: true }, new Set(held)),
+      false, `${held}+${code}`);
+  }
+  // 跨閲覧者: 他閲覧者がTab保持中に自分がAltを押しても遮断
+  assert.equal(inputAllowedByScopes(keyboard,
+    { t: "key", code: "AltLeft", down: true }, new Set(["Tab"])), false);
+  // 通常の修飾キー併用は通す
+  assert.equal(inputAllowedByScopes(keyboard,
+    { t: "key", code: "KeyC", down: true }, new Set(["ControlLeft"])), true);
+  assert.equal(inputAllowedByScopes(keyboard,
+    { t: "key", code: "AltLeft", down: true }, new Set()), true);
+  assert.equal(isSystemChord(new Set(["ShiftLeft", "F10"])), true);
+  assert.equal(isSystemChord(new Set(["F10"])), false);
+  // 解放系はchord成立中でも常時許可
+  assert.equal(inputAllowedByScopes(keyboard,
+    { t: "key", code: "AltLeft", down: false }, new Set(["Tab", "AltLeft"])), true);
+  // system許可時は通る
+  const system = parseGrantScopes(["system"]);
+  assert.equal(inputAllowedByScopes(system,
+    { t: "key", code: "AltLeft", down: true }, new Set(["Tab"])), true);
+});
+
+test("grant scopes fail closed on empty or malformed lists (v5)", () => {
+  assert.deepEqual(parseGrantScopes([]), { mouse: false, keyboard: false, system: false });
+  assert.deepEqual(parseGrantScopes("mouse"), { mouse: false, keyboard: false, system: false });
+  assert.deepEqual(parseGrantScopes(null), { mouse: false, keyboard: false, system: false });
+  assert.deepEqual(parseGrantScopes(undefined), { mouse: true, keyboard: true, system: false });
+});
+
+test("grant expiry uses remaining TTL without extension (v5)", () => {
+  const now = 1_000_000;
+  assert.equal(resolveGrantExpiry(undefined, now), now + 30 * 60 * 1000);
+  assert.equal(resolveGrantExpiry(60_000, now), now + 60_000);
+  assert.equal(resolveGrantExpiry(999 * 60 * 1000, now), now + 30 * 60 * 1000);
+  assert.equal(resolveGrantExpiry(0, now), null);
+  assert.equal(resolveGrantExpiry(-5, now), null);
+  assert.equal(resolveGrantExpiry("x", now), null);
+});
+
+test("keysync chord check includes other viewers' held keys (v5)", () => {
+  const keyboard = parseGrantScopes(["keyboard"]);
+  // 自分はTabだけ同期するが、他閲覧者がAlt保持中なら遮断
+  assert.equal(inputAllowedByScopes(keyboard,
+    { t: "keysync", codes: ["Tab"] }, new Set(["AltLeft"])), false);
+  assert.equal(inputAllowedByScopes(keyboard,
+    { t: "keysync", codes: ["KeyA"] }, new Set(["AltLeft"])), true);
 });

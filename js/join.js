@@ -215,6 +215,7 @@ const DENY_REASONS = {
   "not-monitor": "共有側がモニター全体ではなくウィンドウ／タブを共有しています",
   "user-denied": "共有側が拒否しました",
   limit: "すでに別の端末が操作中です",
+  "agent-outdated": "共有側のエージェントが古いバージョンのため操作できません（最新版への更新が必要です）",
 };
 
 function updateControlStatusText() {
@@ -271,9 +272,20 @@ function receiveControlMessage(raw) {
   }
   if (!message || typeof message !== "object" || typeof message.t !== "string") return;
   if (message.t === "control-grant") {
-    controlScopes = new Set(Array.isArray(message.scopes) && message.scopes.length
-      ? message.scopes.filter((scope) => ["mouse", "keyboard", "system"].includes(scope))
-      : ["mouse", "keyboard"]);
+    // scopes未指定（旧ホスト）のみ既定。空配列・未知のみは拒否扱いにし、
+    // 空許可のまま固まらないようにする。systemはkeyboardを内包する。
+    const scopes = message.scopes === undefined
+      ? ["mouse", "keyboard"]
+      : Array.isArray(message.scopes)
+        ? message.scopes.filter((scope) => ["mouse", "keyboard", "system"].includes(scope))
+        : [];
+    if (scopes.includes("system") && !scopes.includes("keyboard")) scopes.push("keyboard");
+    if (!scopes.length) {
+      resetControlUi("共有側から有効な操作許可が届きませんでした。もう一度リクエストしてください。");
+      return;
+    }
+    controlScopes = new Set(scopes);
+    stickyControlStatus = "";
     setControlGranted(true);
     clearControlRequestTimer();
     updateControlStatusText();
@@ -302,7 +314,9 @@ function receiveControlMessage(raw) {
     for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
     activePointers.clear();
     clearControlRequestTimer();
-    setStickyControlStatus("共有側が操作許可を停止しました。");
+    setStickyControlStatus(message.reason === "expired"
+      ? "操作許可が30分の期限切れで失効しました。必要なら再度リクエストしてください。"
+      : "共有側が操作許可を停止しました。");
     $("keyboard-btn").classList.add("hidden");
     $("special-keybar").classList.add("hidden");
     $("touchpad").classList.add("hidden");

@@ -13,6 +13,10 @@ const bodyLimit = 200_000;
 // 認証系（events/signal/close）が使える予約枠を残す。
 const maxOpQueue = 256;
 const maxUnauthOpQueue = 64;
+// キュー投入前の前処理（本文解析・トークン照合・storage読み）の並行上限。
+// 未認証パスは低い上限、認証系は全体上限で止める。
+const maxPreWork = 128;
+const maxUnauthPreWork = 64;
 // PBKDF2は直列キューの外で並行実行するため、同時実行数にも上限を設ける。
 const maxPinWork = 8;
 // SSEの内部バッファ上限（チャンク数）。接続直後にキュー済みを流せる程度に
@@ -163,6 +167,8 @@ export class Room {
     this.opQueue = Promise.resolve();
     this.opQueueLength = 0;
     this.unauthQueueLength = 0;
+    this.preWorkInFlight = 0;
+    this.unauthPreWorkInFlight = 0;
     this.pinWorkInFlight = 0;
     this.flushPending = new Map();
     this.ready = state.blockConcurrencyWhile(async () => {
@@ -221,6 +227,32 @@ export class Room {
     }
   }
 
+  // 前処理スロットを同期的に確保する。確保できなければ503。
+  // 未認証パスは unauth=true で低い上限も併せて見る。
+  acquirePreWork(unauth) {
+    if (this.preWorkInFlight >= maxPreWork) return false;
+    if (unauth && this.unauthPreWorkInFlight >= maxUnauthPreWork) return false;
+    this.preWorkInFlight++;
+    if (unauth) this.unauthPreWorkInFlight++;
+    return true;
+  }
+
+  releasePreWork(unauth) {
+    this.preWorkInFlight = Math.max(0, this.preWorkInFlight - 1);
+    if (unauth) this.unauthPreWorkInFlight = Math.max(0, this.unauthPreWorkInFlight - 1);
+  }
+
+  // スナップショットに対してトークンを照合する（キュー投入前の分類用。
+  // 反映時の再照合はdispatch側で従来どおり行う）。
+  async tokenMatchesSnapshot(id, token) {
+    const room = await this.state.storage.get("room") || null;
+    if (!room) return { room: null, ok: false };
+    const viewer = id === "host" ? null : room.viewers.find((entry) => entry.id === id);
+    const hash = id === "host" ? room.hostTokenHash : viewer?.tokenHash;
+    const ok = Boolean(hash) && secretEqual(hash, await digest(token || ""));
+    return { room, ok };
+  }
+
   async fetch(request) {
     await this.ready;
     const url = new URL(request.url);
@@ -232,21 +264,45 @@ export class Room {
     if (known[url.pathname] !== request.method) {
       return json(404, { ok: false, error: "not found" });
     }
+    const unauthPath = ["/api/host", "/api/join", "/api/room"].includes(url.pathname);
+    // 前処理（本文解析等）の並行数を、読み始める前に上限化する。
+    if (!this.acquirePreWork(unauthPath)) return busy();
     try {
       // host/joinはPBKDF2をキュー外で行う専用フローへ。
       if (url.pathname === "/api/host") return await this.hostFlow(request);
       if (url.pathname === "/api/join") return await this.joinFlow(request);
       let body = null;
       if (request.method === "POST") {
-        // 本文の読み取り・解析はキュー外。満杯なら読む前に503。
         if (this.opQueueLength >= maxOpQueue) return busy();
         body = await readJson(request);
       }
-      const unauth = url.pathname === "/api/room";
-      const admitted = this.enqueueOp(() => this.dispatch(request, url, body), { unauth });
+      if (url.pathname === "/api/room") {
+        const admitted = this.enqueueOp(() => this.dispatch(request, url, body), { unauth: true });
+        return admitted ?? busy();
+      }
+      // events/signal/close は投入前にトークン照合し、未認証確定分が
+      // 認証系の予約枠を占有しないよう、ここで弾く（反映時再照合は残す）。
+      const id = url.pathname === "/api/events"
+        ? url.searchParams.get("id") || ""
+        : typeof body?.id === "string" ? body.id : "";
+      const token = url.pathname === "/api/events"
+        ? url.searchParams.get("token") || ""
+        : typeof body?.token === "string" ? body.token : "";
+      const { room: snapshot, ok } = await this.tokenMatchesSnapshot(id, token);
+      if (!ok) {
+        if (url.pathname === "/api/signal") {
+          return snapshot ? json(403, { error: "forbidden" }) : json(404, { error: "no room" });
+        }
+        if (url.pathname === "/api/events") return json(404, { error: "invalid" });
+        // closeは従来どおり冪等に200（存在を漏らさない）。
+        return json(200, { ok: true });
+      }
+      const admitted = this.enqueueOp(() => this.dispatch(request, url, body));
       return admitted ?? busy();
     } catch (error) {
       return errorJson(error);
+    } finally {
+      this.releasePreWork(unauthPath);
     }
   }
 
@@ -396,10 +452,13 @@ export class Room {
     const now = Date.now();
     room.pinFailures ??= {};
     room.pinFailureTotal ??= { count: 0, until: 0 };
+    let cleaned = false;
     for (const [key, failure] of Object.entries(room.pinFailures)) {
-      if (failure.until <= now) delete room.pinFailures[key];
+      if (failure.until <= now) { delete room.pinFailures[key]; cleaned = true; }
     }
     if (this.pinLocked(room, ipKey, now)) {
+      // 掃除結果を永続化してから返す（409/429経路で残さない）。
+      if (cleaned) await this.saveRoom(room);
       return json(429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" });
     }
     if (!pinOk) {
@@ -417,8 +476,11 @@ export class Room {
       return json(403, { error: "PINが違います" });
     }
 
-    delete room.pinFailures[ipKey];
-    if (room.viewers.length >= 4) return json(409, { error: "同時視聴は4台までです" });
+    if (room.pinFailures[ipKey]) { delete room.pinFailures[ipKey]; cleaned = true; }
+    if (room.viewers.length >= 4) {
+      if (cleaned) await this.saveRoom(room);
+      return json(409, { error: "同時視聴は4台までです" });
+    }
     const viewerToken = randomHex(16);
     // SSEへ接続しないまま枠を占有し続けないよう、接続期限を最初から付ける。
     const viewer = {
@@ -468,12 +530,18 @@ export class Room {
         this.scheduleFlush(key, connectionId);
         connection.heartbeat = setInterval(() => {
           if (this.connections.get(key)?.id !== connectionId) return;
-          const desiredSize = controller.desiredSize;
-          if (desiredSize === null) {
-            // ストリームが閉じているのに接続が残っている場合は後始末する。
+          const queueDisconnect = () => {
+            // 同じ接続の切断後始末を何度もキューへ積まない。
+            if (connection.disconnectQueued) return;
+            connection.disconnectQueued = true;
             void this.runExclusive(
               () => this.disconnect(key, connectionId, { mode: "error" }),
             ).catch(() => {});
+          };
+          const desiredSize = controller.desiredSize;
+          if (desiredSize === null) {
+            // ストリームが閉じているのに接続が残っている場合は後始末する。
+            queueDisconnect();
             return;
           }
           // 背圧中はheartbeatを積まない（キュー済みsignalを追い越さない）。
@@ -481,9 +549,7 @@ export class Room {
           try {
             controller.enqueue(encoder.encode(": ka\n\n"));
           } catch {
-            void this.runExclusive(
-              () => this.disconnect(key, connectionId, { mode: "error" }),
-            ).catch(() => {});
+            queueDisconnect();
           }
         }, 15_000);
         // startから未解決Promiseを返してはいけない。解決するまでpullが
@@ -594,6 +660,7 @@ export class Room {
       viewer.disconnectedAt && viewer.disconnectedAt <= now && !this.connections.has(viewer.id),
     );
     if (expired.length) {
+      for (const viewer of expired) this.signalRates.delete(viewer.id);
       const expiredIds = new Set(expired.map((viewer) => viewer.id));
       room.viewers = room.viewers.filter((viewer) => !expiredIds.has(viewer.id));
       for (const viewer of expired) {
@@ -658,6 +725,11 @@ export class Room {
     }
     const rateKey = isHost ? "host" : body.id;
     const now = Date.now();
+    if (this.signalRates.size > 64) {
+      for (const [key, entry] of this.signalRates) {
+        if (entry.until <= now) this.signalRates.delete(key);
+      }
+    }
     const rate = this.signalRates.get(rateKey);
     if (!rate || rate.until <= now) this.signalRates.set(rateKey, { count: 1, until: now + 60_000 });
     else if (++rate.count > 600) return json(429, { error: "送信回数が多すぎます" });
@@ -681,6 +753,7 @@ export class Room {
     } else {
       const viewer = room.viewers.find((entry) => entry.id === body.id);
       if (viewer?.tokenHash && secretEqual(viewer.tokenHash, await digest(provided))) {
+        this.signalRates.delete(body.id);
         room.viewers = room.viewers.filter((entry) => entry.id !== body.id);
         await this.saveRoom(room);
         try { await this.send(room, "host", { type: "leave", id: body.id }); } catch {}
@@ -706,6 +779,8 @@ export class Room {
       } catch {}
     }
     this.connections.clear();
+    // 部屋終了でレート記録も消し、再作成した部屋へ引き継がない。
+    this.signalRates.clear();
     await this.state.storage.deleteAll();
     await this.state.storage.deleteAlarm();
     this.room = null;

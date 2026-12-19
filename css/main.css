@@ -552,6 +552,8 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 #viewer-panel:fullscreen #keyboard-input,
 #viewer-panel:fullscreen .play-overlay,
 #viewer-panel:fullscreen .blackout,
+#viewer-panel:fullscreen #fs-hint,
+.page.viewer-active.fullscreen-active #fs-hint,
 .page.viewer-active.fullscreen-active .viewer-status,
 .page.viewer-active.fullscreen-active #special-keybar,
 .page.viewer-active.fullscreen-active #touchpad,

@@ -18,6 +18,8 @@ let controlGranted = false;
 let controlScopes = new Set(); // H4: mouse / keyboard / system
 let joining = false;
 let blackoutActive = false;
+// 全画面中は閲覧専用。入力送信を止め、解放系だけ通す（2026-12-19仕様）。
+let fullscreenActive = false;
 const pressedPhysicalKeys = new Set();
 // 解放世代。releaseAllInputs のたびに進め、古い長押しタイマーの
 // down送信を無効化する。
@@ -63,7 +65,8 @@ function effectivePressedKeys() {
 }
 let keySyncTimer = 0;
 function sendKeySync() {
-  if (!controlGranted) return;
+  // 全画面中はkeysyncハートビートも止める（空集合の解放はreleaseAllInputsが直接送る）。
+  if (!controlGranted || fullscreenActive) return;
   sendInput({ t: "keysync", codes: [...effectivePressedKeys()] });
 }
 function updateKeySource(source, code, down) {
@@ -122,6 +125,8 @@ function sendInput(message, channel = "reliable") {
   }
   // ブラックアウト中は新規入力を止める（解放系だけ通す）。
   if (blackoutActive && !releaseOnly) return;
+  // 全画面中は閲覧専用。新規入力は送らず、解放系だけ通す。
+  if (fullscreenActive && !releaseOnly) return;
   if (message.t === "down") heldButtons++;
   else if (message.t === "up") heldButtons = Math.max(0, heldButtons - 1);
   sendOnChannel(channel, message);
@@ -134,7 +139,7 @@ const wheelCoalescer = createWheelCoalescer(
   (fn) => window.setTimeout(fn, 16),
 );
 function queueWheel(dx, dy, point) {
-  if (!controlGranted || !point) return;
+  if (!controlGranted || !point || fullscreenActive) return;
   wheelCoalescer.push(dx, dy, point);
 }
 function queueWheelEvent(event, point) {
@@ -373,12 +378,24 @@ function receiveControlMessage(raw) {
   }
 }
 
+function setFullscreenActive(active) {
+  const changed = fullscreenActive !== active;
+  fullscreenActive = active;
+  document.querySelector(".page")?.classList.toggle("fullscreen-active", active);
+  $("fs-btn").querySelector("span").textContent = active ? "全画面を終了" : "全画面";
+  if (changed) {
+    // 入る時点（および出る時点）で押下中のキー・ボタンをすべて解放する。
+    // 解放系はsendInputの全画面ガードを通過する。
+    releaseAllInputs();
+    if (active) { $("keyboard-input")?.blur(); document.activeElement?.blur?.(); }
+  }
+}
+
 function updateFullscreenUi() {
-  const isFullscreen = document.fullscreenElement === viewerPanel;
-  document.querySelector(".page")?.classList.toggle("fullscreen-active", isFullscreen);
-  $("fs-btn").querySelector("span").textContent = isFullscreen ? "全画面を終了" : "全画面";
-  $("cursor-btn").classList.toggle("hidden", !isFullscreen);
-  if (!isFullscreen) video.classList.remove("hide-cursor");
+  // iOSのvideo全画面はdocument.fullscreenElementに出ないため両方見る。
+  const isFullscreen = document.fullscreenElement === viewerPanel
+    || Boolean(video.webkitDisplayingFullscreen);
+  setFullscreenActive(isFullscreen);
 }
 
 function pointerPoint(event) {
@@ -435,7 +452,7 @@ function installPointerControls() {
     };
   };
   pad.addEventListener("pointerdown", (event) => {
-    if (!controlGranted || !connection) return;
+    if (fullscreenActive || !controlGranted || !connection) return;
     const point = event.pointerType === "touch" ? { ...cursorPoint } : touchpadPoint(event);
     if (!point) return;
     event.preventDefault();
@@ -473,7 +490,7 @@ function installPointerControls() {
     }
   });
   pad.addEventListener("pointermove", (event) => {
-    if (!controlGranted) return;
+    if (fullscreenActive || !controlGranted) return;
     const pointer = activePointers.get(event.pointerId);
     const point = touchpadPoint(event);
     if (!pointer) {
@@ -515,6 +532,11 @@ function installPointerControls() {
   const finish = (event) => {
     const pointer = activePointers.get(event.pointerId);
     if (!pointer) return;
+    if (fullscreenActive) {
+      window.clearTimeout(pointer.timer);
+      activePointers.delete(event.pointerId);
+      return;
+    }
     event.preventDefault();
     if (pointer.multiTouch && twoFingerTap && !twoFingerTap.scrolled
       && performance.now() - twoFingerTap.at < 300 && pointer.point) {
@@ -529,7 +551,7 @@ function installPointerControls() {
   pad.addEventListener("pointercancel", finish);
   pad.addEventListener("contextmenu", (event) => event.preventDefault());
   pad.addEventListener("wheel", (event) => {
-    if (!controlGranted) return;
+    if (fullscreenActive || !controlGranted) return;
     const point = touchpadPoint(event);
     if (!point) return;
     event.preventDefault();
@@ -541,7 +563,8 @@ function setupDocumentKeyboard() {
   const isFormTarget = (target) => target instanceof HTMLElement
     && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable);
   document.addEventListener("keydown", (event) => {
-    if (!controlGranted || !connection || event.isComposing || isFormTarget(event.target)) return;
+    // 全画面中は閲覧専用。preventDefaultもしないのでEscで確実に抜けられる。
+    if (fullscreenActive || !controlGranted || !connection || event.isComposing || isFormTarget(event.target)) return;
     if (event.metaKey && event.code === "KeyR") return;
     // ツールバーのボタンにフォーカスがある間はTab/Enter/SpaceをローカルUIに残す。
     if (event.target instanceof HTMLElement && event.target.tagName === "BUTTON"
@@ -558,7 +581,7 @@ function setupDocumentKeyboard() {
     updateKeySource(pressedPhysicalKeys, event.code, false);
   });
   document.addEventListener("paste", (event) => {
-    if (!controlGranted || !connection || isFormTarget(event.target)) return;
+    if (fullscreenActive || !controlGranted || !connection || isFormTarget(event.target)) return;
     const text = event.clipboardData?.getData("text");
     if (!text) return;
     event.preventDefault();
@@ -571,7 +594,7 @@ function setupDocumentKeyboard() {
 function setupKeyboardInput() {
   const input = $("keyboard-input");
   input.addEventListener("keydown", (event) => {
-    if (event.isComposing || compositionActive || !controlGranted) return;
+    if (fullscreenActive || event.isComposing || compositionActive || !controlGranted) return;
     event.preventDefault();
     if (!event.repeat) updateKeySource(pressedPhysicalKeys, event.code, true);
   });
@@ -583,13 +606,13 @@ function setupKeyboardInput() {
   input.addEventListener("compositionstart", () => { compositionActive = true; });
   input.addEventListener("compositionend", (event) => {
     compositionActive = false;
-    if (controlGranted && event.data) sendInput({ t: "text", s: event.data.slice(0, 200) });
+    if (!fullscreenActive && controlGranted && event.data) sendInput({ t: "text", s: event.data.slice(0, 200) });
     ignoreComposedInput = true;
     window.setTimeout(() => { ignoreComposedInput = false; }, 100);
     input.value = "";
   });
   input.addEventListener("input", () => {
-    if (!controlGranted || compositionActive || ignoreComposedInput || !input.value) return;
+    if (fullscreenActive || !controlGranted || compositionActive || ignoreComposedInput || !input.value) { input.value = ""; return; }
     sendInput({ t: "text", s: input.value.slice(0, 200) });
     input.value = "";
   });
@@ -628,6 +651,8 @@ function installScreenControls() {
   };
 
   viewport.addEventListener("pointerdown", (event) => {
+    // 全画面中は閲覧専用。preventDefaultもせずシステムジェスチャに委ねる。
+    if (fullscreenActive) return;
     if (event.pointerType === "touch") {
       event.preventDefault();
       try { viewport.setPointerCapture?.(event.pointerId); } catch {}
@@ -669,6 +694,7 @@ function installScreenControls() {
   });
 
   viewport.addEventListener("pointermove", (event) => {
+    if (fullscreenActive) return;
     if (event.pointerType !== "touch") {
       if (controlGranted) sendMove(pointerPoint(event));
       return;
@@ -707,6 +733,14 @@ function installScreenControls() {
   });
 
   const finish = (event) => {
+    if (fullscreenActive) {
+      // 全画面突入時点で解放済み。クリック化せず後始末だけする。
+      mouseButton = null;
+      const touch = touches.get(event.pointerId);
+      if (touch) window.clearTimeout(touch.timer);
+      touches.delete(event.pointerId);
+      return;
+    }
     if (event.pointerType !== "touch") {
       if (controlGranted && mouseButton !== null) {
         const point = pointerPoint(event) || { x: 0.5, y: 0.5 };
@@ -740,7 +774,7 @@ function installScreenControls() {
   viewport.addEventListener("pointerup", finish);
   viewport.addEventListener("pointercancel", finish);
   viewport.addEventListener("pointerenter", (event) => {
-    if (event.pointerType === "touch" || !controlGranted) return;
+    if (fullscreenActive || event.pointerType === "touch" || !controlGranted) return;
     sendMove(pointerPoint(event));
   });
   viewport.addEventListener("pointerleave", (event) => {
@@ -752,7 +786,7 @@ function installScreenControls() {
     mouseButton = null;
   });
   viewport.addEventListener("wheel", (event) => {
-    if (!controlGranted) return;
+    if (fullscreenActive || !controlGranted) return;
     const point = pointerPoint(event);
     if (!point) return;
     event.preventDefault();
@@ -762,11 +796,11 @@ function installScreenControls() {
 }
 
 function setupViewerControls() {
-  $("zoom-in").addEventListener("click", () => setZoom(zoomScale >= 2 ? 1 : zoomScale + 0.5));
+  $("zoom-in").addEventListener("click", () => { if (!fullscreenActive) setZoom(zoomScale >= 2 ? 1 : zoomScale + 0.5); });
 
   for (const button of document.querySelectorAll(".special-key")) {
     button.addEventListener("click", () => {
-      if (!controlGranted) return;
+      if (fullscreenActive || !controlGranted) return;
       const code = button.dataset.code;
       if (button.dataset.mode === "tap") {
         if (!effectivePressedKeys().has(code)) {
@@ -1074,7 +1108,10 @@ async function joinInner() {
 function leave(notify = true) {
   if (document.fullscreenElement === viewerPanel) {
     document.exitFullscreen().catch((error) => console.warn("全画面表示を終了できませんでした。", error));
+  } else if (video.webkitDisplayingFullscreen) {
+    video.webkitExitFullscreen?.();
   }
+  fullscreenActive = false;
   document.querySelector(".page")?.classList.remove("fullscreen-active");
   window.clearInterval(statsTimer);
   statsTimer = 0;
@@ -1150,8 +1187,9 @@ for (const id of ["room-input", "pin-input"]) {
     if (event.key === "Enter") { event.preventDefault(); join(); }
   });
 }
-$("leave-btn").addEventListener("click", () => leave());
+$("leave-btn").addEventListener("click", () => { if (!fullscreenActive) leave(); });
 $("control-request-btn").addEventListener("click", () => {
+  if (fullscreenActive) return;
   if (connection?.channels.get("ctrl")?.readyState !== "open") {
     $("control-status").textContent = "接続がまだ完了していません。数秒待ってからもう一度押してください。";
     return;
@@ -1171,8 +1209,9 @@ $("control-request-btn").addEventListener("click", () => {
     }
   }, 20000);
 });
-$("keyboard-btn").addEventListener("click", () => $("keyboard-input").focus());
+$("keyboard-btn").addEventListener("click", () => { if (!fullscreenActive) $("keyboard-input").focus(); });
 $("unmute-btn").addEventListener("click", async () => {
+  if (fullscreenActive) return;
   const btn = $("unmute-btn");
   if (userUnmuted) {
     userUnmuted = false;
@@ -1194,6 +1233,7 @@ $("unmute-btn").addEventListener("click", async () => {
   }
 });
 $("play-overlay").addEventListener("click", () => {
+  if (fullscreenActive) return;
   // ユーザーのタップ自体が再生許可になる。音声はミュートのまま開始し、
   // 音が欲しい場合は「音声をオンにする」で明示的に切り替える。
   video.muted = true;
@@ -1218,26 +1258,47 @@ video.addEventListener("playing", () => $("play-overlay").classList.add("hidden"
 
 $("fs-btn").addEventListener("click", async () => {
   try {
-    if (!document.fullscreenElement) await viewerPanel.requestFullscreen();
-    else await document.exitFullscreen();
-    if (document.fullscreenElement === viewerPanel && navigator.keyboard?.lock) {
-      try {
-        await navigator.keyboard.lock();
-      } catch (error) {
-        console.warn("全画面時のキーボードロックを利用できません。", error);
+    if (fullscreenActive || document.fullscreenElement === viewerPanel || video.webkitDisplayingFullscreen) {
+      releaseAllInputs();
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen?.();
+      return;
+    }
+    // 入る前に押下中を解放し、遷移中も入力が漏れないよう先にガードを立てる。
+    // Escはロックしない（キーボードロックAPIは使わない）。
+    setFullscreenActive(true);
+    try {
+      if (viewerPanel.requestFullscreen) {
+        await viewerPanel.requestFullscreen();
+      } else if (video.webkitEnterFullscreen) {
+        // iPhone Safariは要素の全画面に非対応。videoのネイティブ全画面を使う。
+        // この場合だけOS標準コントロールが一時表示される（消せない）。
+        video.webkitEnterFullscreen();
+        // 入れなかった場合にガードと無UI表示が残らないよう戻す。
+        window.setTimeout(() => {
+          if (!video.webkitDisplayingFullscreen && !document.fullscreenElement) setFullscreenActive(false);
+        }, 1000);
+      } else if (video.webkitEnterFullScreen) {
+        video.webkitEnterFullScreen();
+        window.setTimeout(() => {
+          if (!video.webkitDisplayingFullscreen && !document.fullscreenElement) setFullscreenActive(false);
+        }, 1000);
+      } else {
+        throw new Error("このブラウザーは全画面表示に対応していません。");
       }
+    } catch (error) {
+      setFullscreenActive(false);
+      throw error;
     }
   } catch (error) {
     showBanner(`全画面表示にできませんでした: ${error.message}`);
   }
 });
 document.addEventListener("fullscreenchange", updateFullscreenUi);
-$("cursor-btn").addEventListener("click", () => {
-  video.classList.toggle("hide-cursor");
-  $("cursor-btn").querySelector("span").textContent = video.classList.contains("hide-cursor")
-    ? "カーソルを表示"
-    : "カーソルを隠す";
-});
+document.addEventListener("fullscreenerror", () => setFullscreenActive(false));
+// iOS video全画面の開始・終了（終了はシステムジェスチャ／標準コントロール）。
+video.addEventListener("webkitbeginfullscreen", () => setFullscreenActive(true));
+video.addEventListener("webkitendfullscreen", () => setFullscreenActive(false));
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") requestWakeLock();
   else {

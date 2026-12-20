@@ -162,7 +162,35 @@ export function createWheelCoalescer(flush, schedule) {
   };
 }
 
-// 全画面（閲覧専用）とブラックアウトで通すのは解放系だけ。
+// 全画面入力の可否。PC（hover+fine pointer）で操作許可がある場合だけ
+// 全画面中も操作でき、それ以外（許可なし・モバイル/タッチ）は閲覧専用。
+export function fullscreenInputBlocked({ fullscreen, granted, finePointer }) {
+  return Boolean(fullscreen) && !(granted && finePointer);
+}
+
+// Keyboard Lock APIで奪うキー。Esc・Windowsキー（Meta）・Alt+Tab・
+// Ctrl系ブラウザショートカット等をページで受けて共有側へ送る。
+// F11は意図的に含めない（全画面解除の出口として保証する）。
+// Ctrl+Alt+Del等OSが予約する組み合わせはここに書いても奪えない。
+export const KEYBOARD_LOCK_KEYS = [
+  "Escape", "Tab", "ContextMenu",
+  "MetaLeft", "MetaRight", "AltLeft", "AltRight",
+  "ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight",
+  "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F12",
+  "KeyW", "KeyT", "KeyN", "KeyR", "KeyL", "KeyD", "KeyP", "KeyS",
+  "KeyF", "KeyH", "KeyJ", "KeyK", "KeyU", "KeyE", "KeyI", "KeyO",
+  "Digit1", "Digit2", "Digit3", "Digit4", "Digit5",
+  "Digit6", "Digit7", "Digit8", "Digit9", "Digit0",
+  "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown",
+  "Home", "End", "PageUp", "PageDown", "Delete", "Insert",
+];
+
+// 全画面の出口キー。共有側へは送らず、ローカルの全画面解除に使う。
+export function isFullscreenExitKey(code) {
+  return code === "F11";
+}
+
+// ブラックアウトと閲覧専用全画面で通すのは解放系だけ。
 // 押下・移動・文字などの新規入力は送らない。
 export function isReleaseOnlyInput(message) {
   if (!message || typeof message !== "object") return false;

@@ -2,8 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
+  KEYBOARD_LOCK_KEYS,
+  fullscreenInputBlocked,
   fullscreenToggleAction,
   iosFullscreenWatchAction,
+  isFullscreenExitKey,
   isReleaseOnlyInput,
   shouldSendInputWhileBlocked,
 } from "../js/control.js";
@@ -13,21 +16,26 @@ const joinHtml = readFileSync(new URL("../join.html", import.meta.url), "utf8");
 const css = readFileSync(new URL("../css/main.css", import.meta.url), "utf8");
 const sw = readFileSync(new URL("../sw.js", import.meta.url), "utf8");
 
-test("fullscreen is view-only: sendInput blocks new input, release passes", () => {
-  assert.match(joinJs, /shouldSendInputWhileBlocked\(fullscreenActive, message\)/);
+test("fullscreen control only on PC with grant; otherwise view-only", () => {
+  assert.match(joinJs, /shouldSendInputWhileBlocked\(fullscreenBlocksInput\(\), message\)/);
   assert.match(joinJs, /shouldSendInputWhileBlocked\(blackoutActive, message\)/);
-  // keysync heartbeat stops in fullscreen; empty-keysync release goes via releaseAllInputs.
-  assert.match(joinJs, /if \(!controlGranted \|\| fullscreenActive\) return;\s*\n\s*sendInput\(\{ t: "keysync"/);
-  assert.match(joinJs, /function queueWheel\(dx, dy, point\) \{\s*\n\s*if \(!controlGranted \|\| !point \|\| fullscreenActive\) return;/);
+  assert.match(joinJs, /matchMedia\?\.\("\(hover: hover\) and \(pointer: fine\)"\)/);
+  // keysync heartbeat and wheel follow the same blocked decision.
+  assert.match(joinJs, /if \(!controlGranted \|\| fullscreenBlocksInput\(\)\) return;\s*\n\s*sendInput\(\{ t: "keysync"/);
+  assert.match(joinJs, /function queueWheel\(dx, dy, point\) \{\s*\n\s*if \(!controlGranted \|\| !point \|\| fullscreenBlocksInput\(\)\) return;/);
+  // Touch stays view-only even in PC fullscreen control mode.
+  assert.match(joinJs, /fullscreenActive && event\.pointerType === "touch"/);
 });
 
-test("every input handler is guarded in fullscreen", () => {
-  const guards = joinJs.match(/fullscreenActive/g) || [];
-  // pointerdown/move/wheel (pad+screen), keydown, paste, keyboard-input,
-  // composition, special keys, zoom, toolbar buttons, play overlay.
-  assert.ok(guards.length >= 20, `fullscreen guards: ${guards.length}`);
-  assert.match(joinJs, /document\.addEventListener\("paste"[\s\S]{0,120}fullscreenActive/);
-  assert.match(joinJs, /compositionend[\s\S]{0,200}!fullscreenActive/);
+test("every input handler follows the fullscreen blocked decision", () => {
+  const guards = joinJs.match(/fullscreenBlocksInput\(\)/g) || [];
+  // sendInput, keysync, wheel, keydown, paste, keyboard-input, composition,
+  // screen pointerdown/move/finish/enter/wheel.
+  assert.ok(guards.length >= 12, `fullscreen guards: ${guards.length}`);
+  assert.match(joinJs, /document\.addEventListener\("paste"[\s\S]{0,160}fullscreenBlocksInput/);
+  assert.match(joinJs, /compositionend[\s\S]{0,200}!fullscreenBlocksInput\(\)/);
+  // Hidden-UI handlers (pad, zoom, special keys, toolbar) stay inert in fullscreen.
+  assert.match(joinJs, /pad\.addEventListener\("pointerdown"[\s\S]{0,120}fullscreenActive/);
 });
 
 test("entering fullscreen releases held keys and buttons", () => {
@@ -36,8 +44,20 @@ test("entering fullscreen releases held keys and buttons", () => {
   assert.match(joinJs, /addEventListener\("fullscreenchange", updateFullscreenUi\)/);
 });
 
-test("Esc is not locked and iOS video fullscreen is supported", () => {
-  assert.doesNotMatch(joinJs, /keyboard\.lock/);
+test("keyboard lock captures Esc/Meta but never F11; iOS fullscreen supported", () => {
+  assert.match(joinJs, /navigator\.keyboard/);
+  assert.match(joinJs, /keyboard\.lock\(KEYBOARD_LOCK_KEYS\)/);
+  assert.match(joinJs, /keyboard\.unlock\(\)/);
+  assert.ok(KEYBOARD_LOCK_KEYS.includes("Escape"));
+  assert.ok(KEYBOARD_LOCK_KEYS.includes("MetaLeft") && KEYBOARD_LOCK_KEYS.includes("MetaRight"));
+  assert.ok(KEYBOARD_LOCK_KEYS.includes("Tab") && KEYBOARD_LOCK_KEYS.includes("AltLeft"));
+  assert.ok(!KEYBOARD_LOCK_KEYS.includes("F11"), "F11 must stay the exit");
+  assert.equal(isFullscreenExitKey("F11"), true);
+  assert.equal(isFullscreenExitKey("Escape"), false);
+  // F11 exits locally and is never sent; lock syncs on grant/exit/revoke paths.
+  assert.match(joinJs, /isFullscreenExitKey\(event\.code\) && fullscreenActive[\s\S]{0,300}exitFullscreen/);
+  assert.match(joinJs, /function syncKeyboardLock\(\)/);
+  assert.match(joinJs, /fullscreenControlActive\(\) && controlScopes\.has\("keyboard"\)/);
   assert.match(joinJs, /video\.webkitEnterFullscreen\(\)/);
   assert.match(joinJs, /webkitbeginfullscreen/);
   assert.match(joinJs, /webkitendfullscreen/);
@@ -45,7 +65,8 @@ test("Esc is not locked and iOS video fullscreen is supported", () => {
 });
 
 test("exit hint is on the normal screen only; cursor button is gone", () => {
-  assert.match(joinHtml, /id="fs-hint"[^>]*>[^<]*Esc/);
+  assert.match(joinHtml, /id="fs-hint"[^>]*>[^<]*F11/);
+  assert.match(joinJs, /全画面中は閲覧専用です[\s\S]{0,200}hasFinePointer/);
   assert.doesNotMatch(joinHtml, /cursor-btn/);
   assert.doesNotMatch(joinJs, /cursor-btn/);
   // Hint and all UI are hidden in fullscreen regardless of control state
@@ -64,6 +85,8 @@ test("exit hint is on the normal screen only; cursor button is gone", () => {
   assert.match(block, /object-fit: contain/);
   assert.match(block, /background: #000/);
   assert.match(block, /cursor: none !important/);
+  // PC fullscreen control mode shows the cursor (still no UI).
+  assert.match(block, /\.fullscreen-control #viewer-panel[\s\S]{0,160}cursor: crosshair !important/);
 });
 
 test("fonts are Georgia headings and system sans body, no webfonts", () => {
@@ -73,7 +96,7 @@ test("fonts are Georgia headings and system sans body, no webfonts", () => {
 });
 
 test("service worker version bumped for the new shell", () => {
-  assert.match(sw, /const VERSION = "v43";/);
+  assert.match(sw, /const VERSION = "v44";/);
 });
 
 // --- Behavioural tests for the pure fullscreen decisions (not regex-only) ---
@@ -103,6 +126,22 @@ test("blocked input: only release messages pass in fullscreen/blackout", () => {
   }
   assert.equal(isReleaseOnlyInput(null), false);
   assert.equal(shouldSendInputWhileBlocked(true, null), false);
+});
+
+test("fullscreen input blocked matrix: PC+grant only", () => {
+  // Not fullscreen: never blocked by fullscreen rule.
+  assert.equal(fullscreenInputBlocked({ fullscreen: false, granted: false, finePointer: false }), false);
+  assert.equal(fullscreenInputBlocked({ fullscreen: false, granted: true, finePointer: true }), false);
+  // Fullscreen + PC + grant: control allowed.
+  assert.equal(fullscreenInputBlocked({ fullscreen: true, granted: true, finePointer: true }), false);
+  // Fullscreen without grant: view-only.
+  assert.equal(fullscreenInputBlocked({ fullscreen: true, granted: false, finePointer: true }), true);
+  // Fullscreen on mobile/touch even with grant: view-only.
+  assert.equal(fullscreenInputBlocked({ fullscreen: true, granted: true, finePointer: false }), true);
+  assert.equal(fullscreenInputBlocked({ fullscreen: true, granted: false, finePointer: false }), true);
+  // Release-only messages still pass while blocked (exit/revoke cleanup).
+  assert.equal(shouldSendInputWhileBlocked(true, { t: "key", code: "Escape", down: false }), true);
+  assert.equal(shouldSendInputWhileBlocked(true, { t: "keysync", codes: [] }), true);
 });
 
 test("fullscreen toggle recovers from guard-only stuck state", () => {

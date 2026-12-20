@@ -334,8 +334,9 @@ button:disabled:hover { transform: none; }
    ヘッダー・ツールバー・特殊キー・タッチパッド・ボタン・トースト・
    再生ボタン・ブラックアウト文言・案内・グラデーション背景・余白・
    角丸のいずれも置かず、モバイル縦/横・PCで同じ「映像だけ」にする。
-   余白部分は黒の単色、カーソルは隠す。入力送信の停止と押下解放は
-   JS側で実施済み（CSSでは止められない）。 */
+   余白部分は黒の単色。カーソルは閲覧専用では隠し、PC＋操作許可の
+   全画面操作モード（.fullscreen-control）では操作のため表示する。
+   入力可否と押下解放はJS側で実施（CSSでは止められない）。 */
 #viewer-panel:fullscreen,
 .page.viewer-active.fullscreen-active #viewer-panel {
   width: 100vw; height: 100dvh; max-width: none; max-height: none;
@@ -346,6 +347,9 @@ button:disabled:hover { transform: none; }
 }
 #viewer-panel:fullscreen *,
 .page.viewer-active.fullscreen-active #viewer-panel * { cursor: none !important; }
+/* PC＋操作許可の全画面操作モードだけカーソルを表示する（UIは出さない）。 */
+.page.viewer-active.fullscreen-active.fullscreen-control #viewer-panel,
+.page.viewer-active.fullscreen-active.fullscreen-control #viewer-panel * { cursor: crosshair !important; }
 .page.viewer-active.fullscreen-active .site-header,
 .page.viewer-active.fullscreen-active .site-footer,
 .page.viewer-active.fullscreen-active .transfer-header,

@@ -73,7 +73,7 @@ test("fonts are Georgia headings and system sans body, no webfonts", () => {
 });
 
 test("service worker version bumped for the new shell", () => {
-  assert.match(sw, /const VERSION = "v42";/);
+  assert.match(sw, /const VERSION = "v43";/);
 });
 
 // --- Behavioural tests for the pure fullscreen decisions (not regex-only) ---
@@ -168,4 +168,22 @@ test("manifest declares 192/512 icons that exist", () => {
   const svg = readFileSync(new URL("../icon.svg", import.meta.url), "utf8");
   assert.match(svg, /viewBox="0 0 256 256"/);
   assert.ok(manifest.icons.some((i) => i.src === "/favicon.ico" && i.sizes === "256x256"));
+});
+
+test("index-only layout overrides are scoped and home-actions is index-only", () => {
+  const block = css.slice(css.indexOf("index.html だけの配置"));
+  assert.ok(block.length > 0);
+  // Every selector in the appended block must be scoped to the index page.
+  for (const line of block.split("\n")) {
+    const t = line.trim();
+    if (t.endsWith("{") && !t.startsWith("@media")) {
+      assert.ok(t.startsWith(".page:has(.home-actions)"), `unscoped selector: ${t}`);
+    }
+  }
+  for (const page of ["client.html", "join.html", "faq.html"]) {
+    const html = readFileSync(new URL(`../${page}`, import.meta.url), "utf8");
+    assert.doesNotMatch(html, /home-actions/, `${page} must not carry home-actions`);
+  }
+  const indexHtml = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  assert.match(indexHtml, /home-actions/);
 });

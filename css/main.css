@@ -397,3 +397,34 @@ button:disabled:hover { transform: none; }
   object-fit: contain; border-radius: 0; background: #000;
   transform: none !important;
 }
+
+/* index.html だけの配置（2026-12-20、参照デザインへ寄せる）。
+   home-actions は index にしかないため、:has() で index のみに効かせ、
+   client / join / faq の共通ルールは一切変えない。
+   フォント（Georgia＋システムゴシック）と橙パレットは現行仕様のまま。 */
+.page:has(.home-actions) .site-header { padding: 1rem 0 .5rem; }
+.page:has(.home-actions) .header-brand { margin-top: 1rem; letter-spacing: -.03em; }
+.page:has(.home-actions) .header-nav { margin-top: 1rem; gap: .8rem; }
+.page:has(.home-actions) .hero { justify-content: center; padding: 2rem 0 1.5rem; }
+.page:has(.home-actions) .brand {
+  font-size: clamp(5rem, 13vw, 7.5rem);
+  line-height: .9; letter-spacing: -.04em; margin-bottom: 1.25rem;
+}
+.page:has(.home-actions) .headline { line-height: 1.35; margin-bottom: .75rem; }
+.page:has(.home-actions) .lede { font-size: 1.05rem; margin-bottom: 2.25rem; }
+.page:has(.home-actions) .home-actions { width: min(620px, 100%); max-width: 620px; gap: .9rem; }
+.page:has(.home-actions) .home-actions .primary-link,
+.page:has(.home-actions) .home-actions .secondary-link { padding: 1rem 1.25rem; }
+.page:has(.home-actions) .feature-grid { margin-top: 1.4rem; gap: 1rem; }
+.page:has(.home-actions) .feature-grid strong { font-size: .9rem; }
+.page:has(.home-actions) .site-footer { padding: .75rem 0 1rem; }
+
+@media (max-width: 640px) {
+  .page:has(.home-actions) .site-header,
+  .page:has(.home-actions) .hero,
+  .page:has(.home-actions) .site-footer { padding-inline: 2rem; }
+  .page:has(.home-actions) .brand { font-size: clamp(4rem, 18vw, 6rem); }
+  .page:has(.home-actions) .home-actions,
+  .page:has(.home-actions) .feature-grid { grid-template-columns: 1fr; }
+  .page:has(.home-actions) .feature-grid { grid-column: auto; }
+}

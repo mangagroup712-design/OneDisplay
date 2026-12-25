@@ -221,6 +221,35 @@ export function shouldSendInputWhileBlocked(blocked, message) {
   return !blocked || isReleaseOnlyInput(message);
 }
 
+// ペースト滞留中の解放系の扱い。downが送信済みならキューを追い越して
+// 即送る（押下残留防止）。downがまだキュー内（未送信）なら相殺せず、
+// 解放も直列化する。相殺すると「貼り付けてすぐEnter」のような短押下が
+// 無言で消失する。keysync空も同様に、キュー内のdownを消さず後ろに並ぶ。
+export function releaseQueueAction(queue, message, sentDownKeys, sentDownButtons) {
+  if (!isReleaseOnlyInput(message)) return "serialize";
+  if (message.t === "key") {
+    return sentDownKeys.has(message.code) ? "overtake" : "serialize";
+  }
+  if (message.t === "up") {
+    return sentDownButtons.has(message.btn) ? "overtake" : "serialize";
+  }
+  // keysync空: 送信済み押下がある場合だけ追い越す。
+  return sentDownKeys.size > 0 ? "overtake" : "serialize";
+}
+
+// EventSourceはHTTPエラー（429/503等）では自動再接続せずCLOSEDになる。
+// その場合だけ手動で再生成する（CONNECTING中の通常エラーは任せる）。
+export function shouldRecreateEventSource(readyState) {
+  return readyState === 2; // EventSource.CLOSED
+}
+
+// 手動再生成のバックオフ（1秒→2→4→…上限30秒）。回数制限（120/分）に
+// 当たり続けない間隔にする。
+export function eventSourceReconnectDelay(attempt) {
+  const n = Number.isFinite(attempt) && attempt > 0 ? Math.floor(attempt) : 0;
+  return Math.min(1000 * 2 ** n, 30000);
+}
+
 // 全画面ボタンの遷移判定。ガードだけ立って実全画面でない状態
 // （遷移失敗・保留）からは reset で必ず復旧できるようにする。
 export function fullscreenToggleAction({ active, actual }) {

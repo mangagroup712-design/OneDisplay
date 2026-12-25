@@ -1,5 +1,5 @@
 import { RTC_CONFIG, tuneSdp, api } from "./rtc.js";
-import { acceptMessageRate, acceptSequence, parseControlMessage } from "./control.js";
+import { acceptMessageRate, acceptSequence, eventSourceReconnectDelay, parseControlMessage, shouldRecreateEventSource } from "./control.js";
 
 const $ = (id) => document.getElementById(id);
 const banner = $("banner");
@@ -122,13 +122,18 @@ async function reconcileAllPeers(current) {
   return addedIds;
 }
 
-function showBanner(message, kind = "error") {
+// tagはバナーの出所管理用。再接続バナーの消去で無関係なバナーを
+// 消したり、古いtagが残って誤消去したりしないよう表示のたびに付け替える。
+function showBanner(message, kind = "error", tag = "") {
   banner.textContent = message;
   banner.className = `banner ${kind}`;
+  banner.dataset.tag = tag;
 }
 
-function clearBanner() {
+function clearBanner(tag = "") {
+  if (tag && banner.dataset.tag !== tag) return;
   banner.classList.add("hidden");
+  banner.dataset.tag = "";
 }
 
 async function baseOrigin() {
@@ -720,15 +725,26 @@ function send(to, data) {
 
 function connectEvents() {
   const { room, token } = session;
-  const events = new EventSource(`/api/events?room=${encodeURIComponent(room)}&id=host&token=${encodeURIComponent(token)}`);
-  session.events = events;
+  const eventsUrl = `/api/events?room=${encodeURIComponent(room)}&id=host&token=${encodeURIComponent(token)}`;
+  let events = null;
   let eventsErrorTimer = 0;
-  events.onopen = () => {
-    window.clearTimeout(eventsErrorTimer);
-    if (session?.events === events && banner.dataset.kind === "reconnect") clearBanner();
+  let eventsReconnectTimer = 0;
+  let eventsReconnectAttempt = 0;
+  const isCurrentEvents = () => session?.events === events;
+  const connect = () => {
+    events = new EventSource(eventsUrl);
+    session.events = events;
+    events.onopen = () => {
+      window.clearTimeout(eventsErrorTimer);
+      eventsErrorTimer = 0;
+      eventsReconnectAttempt = 0;
+      if (isCurrentEvents()) clearBanner("reconnect");
+    };
+    events.onmessage = handleMessage;
+    events.onerror = handleError;
   };
-  events.onmessage = async (event) => {
-    if (!session || session.events !== events) return;
+  const handleMessage = async (event) => {
+    if (!session || !isCurrentEvents()) return;
     let message;
     try { message = JSON.parse(event.data); } catch { return; }
     if (message.type === "viewer") {
@@ -745,17 +761,31 @@ function connectEvents() {
       if (peer) queueSignal(message.from, peer, message.data);
     }
   };
-  events.onerror = () => {
+  const handleError = () => {
+    if (!isCurrentEvents()) return;
+    // HTTPエラー（429/503等）ではEventSourceは自動再接続せず恒久停止
+    // する。CLOSEDを検出したらバックオフ付きで再生成する。
+    if (shouldRecreateEventSource(events.readyState) && !eventsReconnectTimer) {
+      const delay = eventSourceReconnectDelay(eventsReconnectAttempt++);
+      eventsReconnectTimer = window.setTimeout(() => {
+        eventsReconnectTimer = 0;
+        if (session && isCurrentEvents()) connect();
+      }, delay);
+    }
     // SSE定期ローテーション（5分）の自動再接続で一瞬切れるだけの
-    // 場合はバナーを出さない。再接続が遅れた場合だけ案内する。
-    window.clearTimeout(eventsErrorTimer);
-    eventsErrorTimer = window.setTimeout(() => {
-      if (session?.events === events) {
-        showBanner("接続サーバーとの通信を復旧しています…", "ok");
-        banner.dataset.kind = "reconnect";
-      }
-    }, 2500);
+    // 場合はバナーを出さない。初回エラー基準で2.5秒待ち、再武装で
+    // 実障害でも出なくならないようにする。無関係バナーは上書きしない。
+    if (!eventsErrorTimer) {
+      eventsErrorTimer = window.setTimeout(() => {
+        eventsErrorTimer = 0;
+        if (isCurrentEvents()
+          && (banner.classList.contains("hidden") || banner.dataset.tag === "reconnect")) {
+          showBanner("接続サーバーとの通信を復旧しています…", "ok", "reconnect");
+        }
+      }, 2500);
+    }
   };
+  connect();
 }
 
 function queueSignal(id, peer, data) {

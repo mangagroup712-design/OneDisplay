@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { WebSocketServer, WebSocket } from "ws";
-import { inputAllowedByScopes, isSystemChord, isToggleKey, mapNormalizedPoint, originAllowed, parseControlConfig, consentNonceIsFresh, parseGrantScopes, parseJsonConfig, resolveControlConsent, resolveGrantExpiry, scopeLossRelease, validateInputMessage, validateRate } from "./core.mjs";
+import { inputAllowedByScopes, isSystemChord, isToggleKey, mapNormalizedPoint, originAllowed, parseControlConfig, createConsentLatch, latchConsentState, observeConsentLatch, parseGrantScopes, parseJsonConfig, resolveControlConsent, resolveGrantExpiry, scopeLossRelease, validateInputMessage, validateRate } from "./core.mjs";
 
 const version = "1.4.1";
 import { scanCodeForCode } from "./input-map.mjs";
@@ -29,10 +29,8 @@ let controlEnabled = false;
 // enable:true で同意が復活しないよう、ファイル側で enable!=true を
 // 観測するまで再有効化を止めるラッチ。起動直後は前回分の残存を疑い
 // ONで始め、初期化で明示許可（--allow-control）の場合だけ外す。
-let consentLatched = true;
-// ラッチ時点でファイルにあったnonce。これと違うnonceのenable:trueは
-// 新しい明示許可としてラッチを解除する。
-let consentLatchedNonce = null;
+// {latched, nonce, nonceUnknown}。遷移はcore.mjsの純粋関数で行う。
+let consentLatch = createConsentLatch();
 // トレイ「終了」の exit:true を読み取ったら保持する。panic等の
 // 上書きで exit が消えても終了を取りこぼさない。
 let exitLatched = false;
@@ -91,9 +89,9 @@ function readControl() {
   try { return parseControlConfig(fs.readFileSync(controlFile, "utf8")); } catch { return null; }
 }
 function latchConsent() {
-  const config = readControl();
-  consentLatched = true;
-  consentLatchedNonce = typeof config?.nonce === "number" ? config.nonce : null;
+  // 読み取れない場合はnonce不明としてfresh判定を止める（保持nonceが古い
+  // サイクルのものだと残存enable:trueを新許可と誤認するため）。
+  consentLatch = latchConsentState(consentLatch, readControl());
 }
 
 function safeWrite(file, text) {
@@ -143,33 +141,36 @@ function syncTrayControl() {
       for (const client of wss?.clients || []) {
         if (client.isPaired) send(client, { t: "consent-off" });
       }
+      // 通常経路と同様にenable:falseの書き戻しを試みる。古い
+      // enable:trueが残ったまま読めるようになると同意が復活し得る。
+      writeControlFile({ enable: false });
       writeState();
       sendStateToAll();
     }
+    // 読み取り失敗が続いてもstate鮮度を保つ（トレイが終了して
+    // 緊急停止が使えなくなるのを防ぐ）。
+    writeState();
     return;
   }
   if (controlInitialized && config.exit === true) exitLatched = true;
   // ファイル側でOFFを観測したらラッチ解除（次のfalse→trueで再有効化可）。
   // OFF観測を経なくても、nonceが変わったenable:trueは新しい明示許可
   // として解除する（期限切れ直後の再ONが1回握り潰されない）。
-  if (config.enable !== true) consentLatched = false;
-  else if (consentLatched && consentNonceIsFresh(config, consentLatchedNonce)) {
-    consentLatched = false;
-  }
+  consentLatch = observeConsentLatch(consentLatch, config);
   const wasEnabled = controlEnabled;
   const consent = resolveControlConsent(
     { enabled: controlEnabled, expiresAt: controlExpiresAt },
     config,
     Date.now(),
     controlTimeoutMinutes * 60000,
-    consentLatched,
+    consentLatch.latched,
   );
   controlEnabled = consent.enabled;
   controlExpiresAt = consent.expiresAt;
   if (consent.expired) {
     latchConsent();
     writeControlFile({ enable: false });
-  } else if (consentLatched && config.enable === true) {
+  } else if (consentLatch.latched && config.enable === true) {
     // 書けなかった古い enable:true が残っている。OFFへ書き戻して
     // 自己修復する（この間にトレイで許可を押しても、OFF観測後の
     // 再クリックが必要になる。fail-closed側に倒す）。
@@ -624,7 +625,7 @@ function initializeControlAndTray() {
   }
   controlInitialized = true;
   if (startAllowed) {
-    consentLatched = false;
+    consentLatch = { ...consentLatch, latched: false, nonceUnknown: false };
     console.log("起動時オプションによりリモート操作を許可状態で開始します。");
   }
 

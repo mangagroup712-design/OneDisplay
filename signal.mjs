@@ -67,7 +67,9 @@ export function isAllowedHostHeader(hostHeader) {
 // Origin/Sec-Fetch-Siteの無い非ブラウザクライアントは従来どおり通す。
 export function isCrossSiteRequest(headers, host) {
   const site = String(headers?.["sec-fetch-site"] || "").toLowerCase();
-  if (site === "cross-site") return true;
+  // same-site（同一ホスト別ポート・サブドメイン）も遮断する。Originなし
+  // のimg読み込み等で失敗予算を焼けるため。正規ページはsame-origin。
+  if (site === "cross-site" || site === "same-site") return true;
   const origin = headers?.origin;
   if (origin) {
     try { return new URL(origin).host !== host; } catch { return true; }
@@ -325,7 +327,12 @@ export async function handleSignal(req, res) {
     const code = url.searchParams.get("room") || "";
     // 形式不正は存在情報を返さないため失敗に数えない。
     if (!/^\d{6}$/.test(code)) return json(res, 200, { exists: false }), true;
-    if (limited(ip)) return json(res, 429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" }), true;
+    // join処理中の仮予約（pendingJoins）も数える。数えないと並行join中は
+    // 存在判定が実質10回/分まで通ってしまう。
+    if (limited(ip) || (fails.get(ip)?.until > Date.now() ? fails.get(ip).n : 0)
+      + (pendingJoins.get(ip) || 0) >= 5) {
+      return json(res, 429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" }), true;
+    }
     const room = rooms.get(code);
     if (!room) {
       fail(ip);
@@ -442,7 +449,14 @@ export async function handleSignal(req, res) {
       // カーネルバッファがheartbeatを吸収し続ける接続でも、視聴枠の
       // 占有は最大約5分＋切断猶予で終わる。正常なクライアントは
       // EventSourceの自動再接続で即座に戻る（猶予内に再接続すれば枠維持）。
-      if (Date.now() - connectedAt >= 5 * 60 * 1000) { res.end(); return; }
+      if (Date.now() - connectedAt >= 5 * 60 * 1000) {
+        // end()だけだとFINにACKが返らない相手（電源断・回線断）でcloseが
+        // 発火せず、枠解放・猶予開始がTCPタイムアウト任せになる。
+        // 猶予処理（closeハンドラ）を確実に走らせるためdestroyする。
+        // 正常クライアントは再接続で猶予内に枠を維持できる。
+        res.destroy();
+        return;
+      }
       // 未flushの書き込みが60秒以上残る接続は読み手停止とみなし切断する
       // （close処理で枠解放）。heartbeat自体も追跡対象なので、信号が
       // 無い接続でも滞留を検出できる。

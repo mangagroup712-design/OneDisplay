@@ -367,9 +367,7 @@ export class Room {
     let pinHash = "";
     if (pin) {
       if (this.pinWorkInFlight >= maxPinWork) {
-        // 部屋の存在が確定した後の混雑503は存在オラクルになるため、
-        // join-failへ確定させる印を付ける（routeApi側でヘッダーは剥がす）。
-        return json(503, { ok: false, error: "busy" }, { "x-count-fail": "1" });
+        return busy();
       }
       this.pinWorkInFlight++;
       try {
@@ -436,7 +434,11 @@ export class Room {
     }
     let pinOk = true;
     if (snapshot.pinHash) {
-      if (this.pinWorkInFlight >= maxPinWork) return busy();
+      if (this.pinWorkInFlight >= maxPinWork) {
+        // 部屋の存在が確定した後の混雑503は存在オラクルになるため、
+        // join-failへ確定させる印を付ける（routeApi側でヘッダーは剥がす）。
+        return json(503, { ok: false, error: "busy" }, { "x-count-fail": "1" });
+      }
       this.pinWorkInFlight++;
       try {
         const pin = typeof body.pin === "string" ? body.pin : "";
@@ -1076,7 +1078,10 @@ async function checkRateLimit(env, request, bucket, count, { mode = "record", re
 // は失敗予算を消費させず403で弾く（攻撃者サイトが被害者ブラウザに
 // /api/room を読み込ませて正規joinを429にする回帰対策）。
 function isCrossSiteRequest(request, url) {
-  if ((request.headers.get("sec-fetch-site") || "").toLowerCase() === "cross-site") return true;
+  const site = (request.headers.get("sec-fetch-site") || "").toLowerCase();
+  // same-site（サブドメイン等）も遮断する。Originなし読み込みで失敗予算を
+  // 焼けるため。正規ページはsame-origin。
+  if (site === "cross-site" || site === "same-site") return true;
   const origin = request.headers.get("origin");
   if (origin) {
     try { return new URL(origin).host !== url.host; } catch { return true; }

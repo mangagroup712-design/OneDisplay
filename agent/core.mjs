@@ -66,9 +66,38 @@ export function parseControlConfig(raw) {
 // nonceと違うenable:trueは、OFF観測を経ていない新しい明示操作として
 // ラッチを解除してよい（古いenable:trueの残存では解除しない）。
 export function consentNonceIsFresh(config, latchedNonce) {
+  // ラッチnonceが不明（null等）のときはfreshと判定しない。読み取り失敗で
+  // nonceが分からなくなった状態で古いenable:trueを読むと、任意の旧nonceが
+  // 「新しい許可」と誤認され同意が復活するため（fail-closed）。
   return Boolean(config && config.enable === true
     && typeof config.nonce === "number" && Number.isFinite(config.nonce)
+    && typeof latchedNonce === "number" && Number.isFinite(latchedNonce)
     && config.nonce !== latchedNonce);
+}
+
+// 同意ラッチの状態遷移（純粋関数）。nonceUnknown: ラッチ時点で制御ファイルを
+// 読めず、残存し得るenable:trueのnonceが分からない状態。この間はfresh判定を
+// 無効化し、OFF観測まで解除しない。保持nonceが古いサイクルのものだと、
+// 2回目の期限切れ＋読み取り失敗＋書き戻し失敗で残った新しいnonceの
+// enable:trueがfreshと誤認され、再操作なしに同意が復活するため。
+export function createConsentLatch() {
+  return { latched: true, nonce: null, nonceUnknown: true };
+}
+
+export function latchConsentState(state, config) {
+  if (config && typeof config.nonce === "number" && Number.isFinite(config.nonce)) {
+    return { latched: true, nonce: config.nonce, nonceUnknown: false };
+  }
+  return { latched: true, nonce: state?.nonce ?? null, nonceUnknown: true };
+}
+
+export function observeConsentLatch(state, config) {
+  if (!config || typeof config !== "object") return state;
+  if (config.enable !== true) return { ...state, latched: false, nonceUnknown: false };
+  if (state.latched && !state.nonceUnknown && consentNonceIsFresh(config, state.nonce)) {
+    return { ...state, latched: false };
+  }
+  return state;
 }
 
 export function parseJsonConfig(raw, fallback) {

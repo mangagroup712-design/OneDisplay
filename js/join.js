@@ -1,5 +1,5 @@
 import { RTC_CONFIG, tuneSdp, api } from "./rtc.js";
-import { KEYBOARD_LOCK_KEYS, createWheelCoalescer, fullscreenInputBlocked, fullscreenToggleAction, iosFullscreenWatchAction, isFullscreenExitKey, isReleaseOnlyInput, normalizeWheelDelta, normalizedVideoPoint, shouldSendInputWhileBlocked } from "./control.js";
+import { KEYBOARD_LOCK_KEYS, createWheelCoalescer, eventSourceReconnectDelay, fullscreenInputBlocked, fullscreenToggleAction, iosFullscreenWatchAction, isFullscreenExitKey, isReleaseOnlyInput, normalizeWheelDelta, normalizedVideoPoint, releaseQueueAction, shouldRecreateEventSource, shouldSendInputWhileBlocked } from "./control.js";
 
 const $ = (id) => document.getElementById(id);
 const banner = $("banner");
@@ -193,13 +193,19 @@ function releaseLatchedSpecialKeys() {
   setZoom(1);
 }
 
-function showBanner(message, kind = "error") {
+// tagはバナーの出所管理用。再接続バナーの消去で無関係なバナーを
+// 消したり、逆に古いtagが残って誤消去したりしないよう、表示のたびに
+// tagを付け替え、tag指定の消去は一致した場合だけ行う。
+function showBanner(message, kind = "error", tag = "") {
   banner.textContent = message;
   banner.className = `banner ${kind}`;
+  banner.dataset.tag = tag;
 }
 
-function clearBanner() {
+function clearBanner(tag = "") {
+  if (tag && banner.dataset.tag !== tag) return;
   banner.classList.add("hidden");
+  banner.dataset.tag = "";
 }
 
 function setStatus(message) {
@@ -320,37 +326,26 @@ function dispatchInput(message, channel = "reliable") {
 function sendInput(message, channel = "reliable") {
   if (!inputGateAllows(message)) return;
   if (message.t !== "move" && (inputSendQueue.length || inputSendTimer)) {
-    // 解放系の追い越し: downが送信済みなら即送る。downがまだキュー内
-    // なら相殺して取り除き、解放自体は送らない（順序逆転で残留させない）。
-    const isKeyRelease = message.t === "key" && !message.down;
-    const isButtonRelease = message.t === "up";
-    const isKeysyncClear = message.t === "keysync" && message.codes.length === 0;
-    if (isKeyRelease || isButtonRelease || isKeysyncClear) {
-      let cancelledQueuedDown = false;
-      for (let i = inputSendQueue.length - 1; i >= 0; i--) {
-        const queued = inputSendQueue[i];
-        if (isKeysyncClear && ((queued.t === "key" && queued.down) || queued.t === "keysync")) {
-          inputSendQueue.splice(i, 1);
-          cancelledQueuedDown = true;
-        } else if (isKeyRelease && queued.t === "key" && queued.down && queued.code === message.code) {
-          inputSendQueue.splice(i, 1);
-          cancelledQueuedDown = true;
-        } else if (isKeyRelease && queued.t === "keysync" && queued.codes.includes(message.code)) {
-          queued.codes = queued.codes.filter((code) => code !== message.code);
-        } else if (isButtonRelease && queued.t === "down" && queued.btn === message.btn) {
-          inputSendQueue.splice(i, 1);
-          cancelledQueuedDown = true;
+    // 解放系の追い越しはdown送信済みの場合のみ。downがまだキュー内
+    // （未送信）なら相殺せず解放も直列化する。相殺するとペースト滞留中
+    // の短押下（貼り付けてすぐEnter等）が無言で消失する。
+    if (isReleaseOnlyInput(message)
+      && releaseQueueAction(inputSendQueue, message, sentDownKeys, sentDownButtons) === "overtake") {
+      // 追い越す解放より後に古いkeysyncが届いて押下を復活させないよう、
+      // キュー内のkeysyncから解放済みコードを外す（down自体は消さない）。
+      if (message.t === "key") {
+        for (const queued of inputSendQueue) {
+          if (queued.t === "keysync") {
+            queued.codes = queued.codes.filter((code) => code !== message.code);
+          }
+        }
+      } else if (message.t === "keysync") {
+        for (let i = inputSendQueue.length - 1; i >= 0; i--) {
+          if (inputSendQueue[i].t === "keysync") inputSendQueue.splice(i, 1);
         }
       }
-      const alreadySent = isKeysyncClear
-        ? sentDownKeys.size > 0
-        : isKeyRelease ? sentDownKeys.has(message.code) : sentDownButtons.has(message.btn);
-      if (alreadySent) {
-        dispatchInput(message, channel);
-        return;
-      }
-      if (cancelledQueuedDown) return; // 相殺済み。送るものはない
-      // 送信済みでもキュー内でもない解放は通常どおり直列化する。
+      dispatchInput(message, channel);
+      return;
     }
     // wheelはキュー内で最新位置へ合体し、滞留で解放を延ばさない。
     if (message.t === "wheel") {
@@ -1436,17 +1431,25 @@ async function joinInner() {
       }
     };
 
-    const events = new EventSource(
-      `/api/events?room=${encodeURIComponent(room)}&id=${encodeURIComponent(result.id)}&token=${encodeURIComponent(result.token)}`,
-    );
-    currentConnection.events = events;
+    const eventsUrl = `/api/events?room=${encodeURIComponent(room)}&id=${encodeURIComponent(result.id)}&token=${encodeURIComponent(result.token)}`;
     const isCurrentEvents = () => connection === currentConnection && currentConnection.events === events;
+    let events = null;
     let eventsErrorTimer = 0;
-    events.onopen = () => {
-      window.clearTimeout(eventsErrorTimer);
-      if (isCurrentEvents()) clearBanner();
+    let eventsReconnectTimer = 0;
+    let eventsReconnectAttempt = 0;
+    const connectEvents = () => {
+      events = new EventSource(eventsUrl);
+      currentConnection.events = events;
+      events.onopen = () => {
+        window.clearTimeout(eventsErrorTimer);
+        eventsErrorTimer = 0;
+        eventsReconnectAttempt = 0;
+        if (isCurrentEvents()) clearBanner("reconnect");
+      };
+      events.onmessage = handleEventsMessage;
+      events.onerror = handleEventsError;
     };
-    events.onmessage = (event) => {
+    const handleEventsMessage = (event) => {
       // 旧EventSourceのended/signalで新接続を落とさない。
       if (!isCurrentEvents()) return;
       let message;
@@ -1462,14 +1465,31 @@ async function joinInner() {
         leave(false);
       }
     };
-    events.onerror = () => {
+    const handleEventsError = () => {
+      if (!isCurrentEvents()) return;
+      // HTTPエラー（429/503等）ではEventSourceは自動再接続せず恒久停止
+      // する。CLOSEDを検出したらバックオフ付きで再生成する。
+      if (shouldRecreateEventSource(events.readyState) && !eventsReconnectTimer) {
+        const delay = eventSourceReconnectDelay(eventsReconnectAttempt++);
+        eventsReconnectTimer = window.setTimeout(() => {
+          eventsReconnectTimer = 0;
+          if (connection === currentConnection) connectEvents();
+        }, delay);
+      }
       // SSE定期ローテーション（5分）の自動再接続で一瞬切れるだけの
-      // 場合はバナーを出さない。再接続が遅れた場合だけ案内する。
-      window.clearTimeout(eventsErrorTimer);
-      eventsErrorTimer = window.setTimeout(() => {
-        if (isCurrentEvents()) showBanner("接続サーバーとの通信を復旧しています…", "ok");
-      }, 2500);
+      // 場合はバナーを出さない。初回エラー基準で2.5秒待ち、再武装で
+      // 実障害でも出なくならないようにする。無関係バナーは上書きしない。
+      if (!eventsErrorTimer) {
+        eventsErrorTimer = window.setTimeout(() => {
+          eventsErrorTimer = 0;
+          if (isCurrentEvents()
+            && (banner.classList.contains("hidden") || banner.dataset.tag === "reconnect")) {
+            showBanner("接続サーバーとの通信を復旧しています…", "ok", "reconnect");
+          }
+        }, 2500);
+      }
     };
+    connectEvents();
 
     $("join-card").classList.add("hidden");
     $("viewer-panel").classList.remove("hidden");

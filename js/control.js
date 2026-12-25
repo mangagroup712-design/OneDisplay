@@ -172,8 +172,11 @@ export function fullscreenInputBlocked({ fullscreen, granted, finePointer }) {
 // Ctrl系ブラウザショートカット等をページで受けて共有側へ送る。
 // F11は意図的に含めない（全画面解除の出口として保証する）。
 // Ctrl+Alt+Del等OSが予約する組み合わせはここに書いても奪えない。
-// ロック対象はF11を除く標準コード全て。リスト外の第二キーを含む
-// OSショートカット（Win+V、Win+X、Alt+Space等）がローカルに漏れるため。
+// 収録範囲は下に列挙したコードだけ（英字・数字・主要記号・修飾キー・
+// F1〜F10/F12・ナビゲーション・テンキー主要キー等）。Win+V、Win+X、
+// Alt+Space等は第二キーも列挙済みなので対象になるが、F11やリスト外の
+// コード（メディアキー、F13以降、Fn等）を含む組み合わせは奪えず
+// ローカルに漏れる。「F11以外すべて」ではない点に注意。
 // 無効なコードが1つ混ざるとlock()全体がrejectされるので、
 // UIEventsのcode値として標準のものだけを列挙する。
 export const KEYBOARD_LOCK_KEYS = [

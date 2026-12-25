@@ -3,7 +3,7 @@ import https from "node:https";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { handleSignal } from "./signal.mjs";
+import { handleSignal, isAllowedHostHeader } from "./signal.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = __dirname;
@@ -57,6 +57,13 @@ function send(req, res, status, filePath) {
 
 async function handleRequest(req, res) {
   for (const [name, value] of Object.entries(securityHeaders)) res.setHeader(name, value);
+  // DNSリバインディング対策: 静的配信・APIともHostはlocalhostか
+  // IPリテラルだけを許可し、DNS名Hostは拒否する。
+  if (!isAllowedHostHeader(req.headers.host)) {
+    res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+    res.end("Forbidden");
+    return;
+  }
   if (!["GET", "HEAD", "POST"].includes(req.method || "")) {
     res.writeHead(405, { "Content-Type": "text/plain; charset=utf-8" });
     res.end("Method not allowed");
@@ -97,7 +104,7 @@ async function handleRequest(req, res) {
   const isPage = segments.length === 1 && /^[\w.-]+\.html$/i.test(segments[0]);
   const isStaticAsset = (segments[0] === "css" && /\.css$/i.test(urlPath))
     || (segments[0] === "js" && /\.js$/i.test(urlPath));
-  const isRootAsset = ["/manifest.json", "/favicon.ico", "/404.png", "/sw.js"].includes(urlPath);
+  const isRootAsset = ["/manifest.json", "/favicon.ico", "/icon.svg", "/404.png", "/sw.js"].includes(urlPath);
   if (!safeSegments || !(urlPath === "/" || isPage || isStaticAsset || isRootAsset)) {
     send(req, res, 404, path.join(root, "404.html"));
     return;

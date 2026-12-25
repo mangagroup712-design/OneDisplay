@@ -1,5 +1,6 @@
 // OneDisplay シグナリングサーバー（SSE + POST）。映像・音声はWebRTCでP2P転送され、ここは接続情報のみ中継します。
 import crypto from "node:crypto";
+import net from "node:net";
 import os from "node:os";
 
 const rooms = new Map();
@@ -8,17 +9,56 @@ const hostRequests = new Map();
 const rid = (n) => crypto.randomBytes(n).toString("hex");
 const hash = (v) => crypto.createHash("sha256").update(String(v)).digest("hex");
 const attempts = new Map();
+// レート記録の件数上限。満杯時に新規IPを一律拒否せず、最古（最も長く
+// 更新されていない）記録を追い出して空ける（記録は60秒で失効する）。
+const maxRateEntries = 4096;
+function setCapped(map, key, value) {
+  if (!map.has(key)) {
+    while (map.size >= maxRateEntries) map.delete(map.keys().next().value);
+  } else {
+    map.delete(key); // 更新順を最新へ移し、追い出し対象を最古に保つ
+  }
+  map.set(key, value);
+}
 function allowAttempt(bucket, ip, limit) {
   const key = `${bucket}:${ip}`;
   const now = Date.now();
   const entry = attempts.get(key);
   if (!entry || entry.until <= now) {
-    if (attempts.size > 4096) return false;
-    attempts.set(key, { n: 1, until: now + 60000 });
+    setCapped(attempts, key, { n: 1, until: now + 60000 });
     return true;
   }
   if (entry.n >= limit) return false;
   entry.n++;
+  setCapped(attempts, key, entry);
+  return true;
+}
+// DNSリバインディング対策: HostはlocalhostかIPリテラルだけを許可する。
+// 攻撃者のDNS名がLANアドレスへ解決されても、その名前のHostは弾く
+// （LAN利用はIPアドレス直打ちが前提。mDNS名等は使えない）。
+export function isAllowedHostHeader(hostHeader) {
+  if (typeof hostHeader !== "string") return false;
+  const host = hostHeader.trim();
+  if (!host || /[\s/@\\%]/.test(host)) return false;
+  let name;
+  let port = null;
+  if (host.startsWith("[")) {
+    const close = host.indexOf("]");
+    if (close < 0) return false;
+    name = host.slice(1, close);
+    const rest = host.slice(close + 1);
+    if (rest) {
+      if (!rest.startsWith(":")) return false;
+      port = rest.slice(1);
+    }
+    if (net.isIP(name) !== 6) return false;
+  } else {
+    const parts = host.split(":");
+    if (parts.length > 2) return false; // 素のIPv6（角括弧なし）は不正
+    [name, port = null] = parts;
+    if (name.toLowerCase() !== "localhost" && net.isIP(name) !== 4) return false;
+  }
+  if (port !== null && (!/^\d{1,5}$/.test(port) || Number(port) > 65535)) return false;
   return true;
 }
 const code = () => String(crypto.randomInt(0, 1000000)).padStart(6, "0");
@@ -84,12 +124,34 @@ function sanitizeSignal(data) {
   }
   return null;
 }
-function push(peer, msg) {
-  if (peer.res) {
-    if (peer.res.writableLength > 1_000_000) { peer.res.destroy(); return false; }
-    peer.res.write(`data: ${JSON.stringify(msg)}\n\n`);
-    return true;
+// SSE書き込みを未flush時間で追跡する。読み手が止まってもカーネルの
+// 送信バッファが小さいheartbeatを吸収し続け、writableLengthだけでは
+// ゾンビ接続を検出できないため、writeコールバック（flush完了）までの
+// 経過時間でも判定する（heartbeat側で60秒超を切断）。
+function writeSse(peer, chunk) {
+  const res = peer.res;
+  if (!res) return false;
+  if (res.writableLength > 1_000_000) { res.destroy(); return false; }
+  // 未flush書き込みの時刻キュー。最古の未flush時刻で滞留を判定する
+  // （連続送信でもflushが進んでいれば最古時刻は更新される）。
+  peer.ssePendingQueue ??= [];
+  peer.ssePendingQueue.push(Date.now());
+  peer.ssePendingSince = peer.ssePendingQueue[0];
+  try {
+    res.write(chunk, () => {
+      if (peer.res !== res) return;
+      peer.ssePendingQueue.shift();
+      peer.ssePendingSince = peer.ssePendingQueue[0] ?? null;
+    });
+  } catch {
+    peer.ssePendingQueue.pop();
+    peer.ssePendingSince = peer.ssePendingQueue[0] ?? null;
+    return false;
   }
+  return true;
+}
+function push(peer, msg) {
+  if (peer.res) return writeSse(peer, `data: ${JSON.stringify(msg)}\n\n`);
   const bytes = peer.queue.reduce((sum, item) => sum + JSON.stringify(item).length, 0);
   if (peer.queue.length >= 128 || bytes > 512000) return false;
   peer.queue.push(msg);
@@ -102,6 +164,8 @@ function closePeer(peer) {
   peer.timer = null;
   peer.res?.end();
   peer.res = null;
+  peer.ssePendingQueue = [];
+  peer.ssePendingSince = null;
 }
 function closeRoom(code_) {
   const room = rooms.get(code_);
@@ -134,8 +198,8 @@ function limited(ip) {
 }
 function fail(ip) {
   const f = fails.get(ip);
-  if (!f || f.until < Date.now()) fails.set(ip, { n: 1, until: Date.now() + 60000 });
-  else f.n++;
+  if (!f || f.until < Date.now()) setCapped(fails, ip, { n: 1, until: Date.now() + 60000 });
+  else { f.n++; setCapped(fails, ip, f); }
 }
 setInterval(() => {
   for (const [ip, entry] of fails) if (entry.until <= Date.now()) fails.delete(ip);
@@ -146,11 +210,12 @@ function allowHost(ip) {
   const now = Date.now();
   const entry = hostRequests.get(ip);
   if (!entry || entry.until <= now) {
-    hostRequests.set(ip, { n: 1, until: now + 60000 });
+    setCapped(hostRequests, ip, { n: 1, until: now + 60000 });
     return true;
   }
   if (entry.n >= 10) return false;
   entry.n++;
+  setCapped(hostRequests, ip, entry);
   return true;
 }
 function lanIps() {
@@ -167,7 +232,12 @@ export async function handleSignal(req, res) {
   const url = new URL(req.url, "http://x");
   const p = url.pathname;
   const ip = req.socket.remoteAddress || "";
-  // 別オリジンからの状態変更（CSRF）とDNSリバインディング対策。
+  // DNSリバインディング対策（/api/info含む全API）。serve.mjs側でも
+  // 静的配信含め同じ検証を行うが、ここでも単体で守る。
+  if (!isAllowedHostHeader(req.headers.host)) {
+    return json(res, 403, { error: "host rejected" }), true;
+  }
+  // 別オリジンからの状態変更（CSRF）対策。
   if (req.method === "POST") {
     const type = String(req.headers["content-type"] || "").split(";")[0].trim();
     if (type !== "application/json") return json(res, 415, { error: "application/json required" }), true;
@@ -185,10 +255,20 @@ export async function handleSignal(req, res) {
 
   if (p === "/api/room" && req.method === "GET") {
     if (!allowAttempt("room", ip, 60)) return json(res, 429, { error: "試行回数が多すぎます" }), true;
+    // 存在確認も部屋走査に使えるため、join失敗と同じ制限（5回/分）を
+    // 適用する。判定から記録までawaitが無く、並行リクエストでも割れない。
     const code = url.searchParams.get("room") || "";
+    // 形式不正は存在情報を返さないため失敗に数えない。
     if (!/^\d{6}$/.test(code)) return json(res, 200, { exists: false }), true;
+    if (limited(ip)) return json(res, 429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" }), true;
     const room = rooms.get(code);
-    return json(res, 200, room ? { exists: true, pinRequired: !!room.pinHash } : { exists: false }), true;
+    if (!room) {
+      fail(ip);
+      return json(res, 200, { exists: false }), true;
+    }
+    // 存在した成功で失敗カウンタは消さない（走査の合間に既知の部屋を
+    // 確認して制限をリセットさせない）。
+    return json(res, 200, { exists: true, pinRequired: !!room.pinHash }), true;
   }
 
   if (p === "/api/host" && req.method === "POST") {
@@ -197,12 +277,15 @@ export async function handleSignal(req, res) {
     const b = await readBody(req);
     const pin = typeof b.pin === "string" ? b.pin : b.pin == null ? "" : null;
     if (pin === null || (pin && !/^\d{6,8}$/.test(pin))) return json(res, 400, { error: "PINは6〜8桁の数字にしてください" }), true;
-    let c;
-    do c = code(); while (rooms.has(c));
     const hostToken = rid(16);
     const pinSalt = pin ? rid(16) : "";
     const pinDigest = pin ? await pinHash(pin, pinSalt) : "";
     if (pin && pinDigest === null) return json(res, 503, { error: "混雑しています。しばらくしてからやり直してください" }), true;
+    // 部屋コードの重複確認から登録まではawaitを挟まない。PBKDF2の
+    // await中に同コードの部屋が作られても上書きしない。容量も再確認。
+    if (rooms.size >= 1000) return json(res, 503, { error: "利用中の部屋が上限です。しばらくしてからやり直してください" }), true;
+    let c;
+    do c = code(); while (rooms.has(c));
     const room = {
       pinSalt,
       pinHash: pinDigest,
@@ -226,6 +309,7 @@ export async function handleSignal(req, res) {
     const room = rooms.get(roomCode);
     if (!room) { fail(ip); return json(res, 404, { error: "部屋が見つかりません" }), true; }
     if (room.pinFailTotal.until > Date.now() && room.pinFailTotal.n >= 30) {
+      fail(ip);
       return json(res, 429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" }), true;
     }
     const pin = typeof b.pin === "string" ? b.pin : "";
@@ -237,8 +321,9 @@ export async function handleSignal(req, res) {
       else room.pinFailTotal.n++;
       return json(res, 403, { error: "PINが違います" }), true;
     }
-    fails.delete(ip);
-    if (room.viewers.size >= 4) return json(res, 409, { error: "同時視聴は4台までです" }), true;
+    // PIN成功でも失敗カウンタは消さない（既知PINの部屋への成功joinで
+    // 走査制限をリセットさせない）。満員409も失敗として数える。
+    if (room.viewers.size >= 4) { fail(ip); return json(res, 409, { error: "同時視聴は4台までです" }), true; }
     const id = rid(6), token = rid(16);
     const viewer = { tokenHash: hash(token), queue: [], res: null, ka: null, timer: null, signalRate: null };
     room.viewers.set(id, viewer);
@@ -261,17 +346,29 @@ export async function handleSignal(req, res) {
       : room.viewers.get(id) && eq(room.viewers.get(id).tokenHash, hash(token || "")) ? room.viewers.get(id) : null);
     if (!peer) return json(res, 404, { error: "invalid" }), true;
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive", "X-Accel-Buffering": "no" });
-    res.write("retry: 1000\n\n");
+    // 無信号のまま死んだピア（電源断・回線断）をOSのTCP keepaliveでも
+    // 検出する。プロセス停止等でACKだけ返る場合は下の未flush判定が担う。
+    try { req.socket.setKeepAlive(true, 15000); } catch {}
     if (peer.ka) clearInterval(peer.ka);
     peer.res?.end();
     peer.res = res;
+    peer.ssePendingQueue = [];
+    peer.ssePendingSince = null;
+    writeSse(peer, "retry: 1000\n\n");
     if (peer.timer) { clearTimeout(peer.timer); peer.timer = null; }
     if (id === "host") clearTimeout(room.timer);
     for (const m of peer.queue.splice(0)) push(peer, m);
     let stallCount = 0;
     peer.ka = setInterval(() => {
-      if (res.writableLength < 1_000_000) { stallCount = 0; res.write(": ka\n\n"); }
-      // 受信が止まった滞留接続はゾンビ化させず切断する（close処理で枠解放）。
+      if (peer.res !== res) return;
+      // 未flushの書き込みが60秒以上残る接続は読み手停止とみなし切断する
+      // （close処理で枠解放）。heartbeat自体も追跡対象なので、信号が
+      // 無い接続でも滞留を検出できる。
+      if (peer.ssePendingSince && Date.now() - peer.ssePendingSince >= 60000) {
+        res.destroy();
+        return;
+      }
+      if (res.writableLength < 1_000_000) { stallCount = 0; writeSse(peer, ": ka\n\n"); }
       else if (++stallCount >= 4) res.destroy();
     }, 15000);
     req.on("close", () => {
@@ -279,6 +376,8 @@ export async function handleSignal(req, res) {
       if (peer.ka) clearInterval(peer.ka);
       peer.ka = null;
       peer.res = null;
+      peer.ssePendingQueue = [];
+      peer.ssePendingSince = null;
       if (id === "host") {
         room.timer = setTimeout(() => closeRoom(c), 15000);
       } else {

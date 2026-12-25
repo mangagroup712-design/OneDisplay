@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { WebSocketServer, WebSocket } from "ws";
-import { inputAllowedByScopes, isSystemChord, mapNormalizedPoint, originAllowed, parseGrantScopes, parseJsonConfig, resolveControlConsent, resolveGrantExpiry, scopeLossRelease, validateInputMessage, validateRate } from "./core.mjs";
+import { inputAllowedByScopes, isSystemChord, isToggleKey, mapNormalizedPoint, originAllowed, parseGrantScopes, parseJsonConfig, resolveControlConsent, resolveGrantExpiry, scopeLossRelease, validateInputMessage, validateRate } from "./core.mjs";
 
 const version = "1.4.1";
 import { scanCodeForCode } from "./input-map.mjs";
@@ -22,6 +22,17 @@ fs.mkdirSync(stateDir, { recursive: true });
 const stateFile = path.join(stateDir, "onedisplay-agent-state.json");
 const controlFile = path.join(stateDir, "onedisplay-agent-control.json");
 let controlEnabled = false;
+// panic/期限切れ後に enable:false をファイルへ書けなかった場合、古い
+// enable:true で同意が復活しないよう、ファイル側で enable!=true を
+// 観測するまで再有効化を止めるラッチ。起動直後は前回分の残存を疑い
+// ONで始め、初期化で明示許可（--allow-control）の場合だけ外す。
+let consentLatched = true;
+// トレイ「終了」の exit:true を読み取ったら保持する。panic等の
+// 上書きで exit が消えても終了を取りこぼさない。
+let exitLatched = false;
+// 初期化で制御ファイルを上書き済みか。初期化前に残っていた exit:true は
+// 前回プロセス分なので保持対象にしない。
+let controlInitialized = false;
 let controlExpiresAt = 0;
 let controlTimeoutMinutes = Number(process.env.ONEDISPLAY_CONTROL_MINUTES || 60);
 if (!Number.isFinite(controlTimeoutMinutes) || controlTimeoutMinutes < 1 || controlTimeoutMinutes > 240) {
@@ -70,9 +81,29 @@ function readJson(file, fallback) {
 }
 
 function safeWrite(file, text) {
-  try { fs.writeFileSync(file, text, "utf8"); } catch (error) {
+  try { fs.writeFileSync(file, text, "utf8"); return true; } catch (error) {
     console.error("状態ファイルへ書き込めませんでした:", error.message);
+    return false;
   }
+}
+
+// 制御ファイルへの書き込み。トレイ「終了」の exit:true が既に書かれて
+// いたら上書きで消さず保持し、終了ラッチも立てる。
+function writeControlFile(config) {
+  if (controlInitialized && readJson(controlFile, {}).exit === true) {
+    exitLatched = true;
+    config = { ...config, exit: true };
+  }
+  return safeWrite(controlFile, JSON.stringify(config));
+}
+
+// 文字数一致・バイト数不一致（マルチバイト文字）で timingSafeEqual が
+// 例外を投げないよう、Buffer化してバイト長で比較する。
+function timingSafeEqualString(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const ba = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
 }
 function writeState() {
   safeWrite(stateFile, JSON.stringify({
@@ -85,16 +116,28 @@ function writeState() {
 
 function syncTrayControl() {
   const config = readJson(controlFile, {});
+  if (controlInitialized && config.exit === true) exitLatched = true;
+  // ファイル側でOFFを観測したらラッチ解除（次のfalse→trueで再有効化可）。
+  if (config.enable !== true) consentLatched = false;
   const wasEnabled = controlEnabled;
   const consent = resolveControlConsent(
     { enabled: controlEnabled, expiresAt: controlExpiresAt },
     config,
     Date.now(),
     controlTimeoutMinutes * 60000,
+    consentLatched,
   );
   controlEnabled = consent.enabled;
   controlExpiresAt = consent.expiresAt;
-  if (consent.expired) safeWrite(controlFile, JSON.stringify({ enable: false }));
+  if (consent.expired) {
+    consentLatched = true;
+    writeControlFile({ enable: false });
+  } else if (consentLatched && config.enable === true) {
+    // 書けなかった古い enable:true が残っている。OFFへ書き戻して
+    // 自己修復する（この間にトレイで許可を押しても、OFF観測後の
+    // 再クリックが必要になる。fail-closed側に倒す）。
+    writeControlFile({ enable: false });
+  }
   if (wasEnabled && !controlEnabled) {
     releaseAll();
     // 同意OFF遷移を明示通知し、ページ側grantも全取消させる
@@ -199,7 +242,11 @@ function panic() {
   releaseAll();
   controlEnabled = false;
   controlExpiresAt = 0;
-  safeWrite(controlFile, JSON.stringify({ enable: false }));
+  // 書き込みに失敗しても古い enable:true で同意が復活しないよう
+  // 先にラッチを立て、書き込みは1回リトライする。失敗が続いても
+  // syncTrayControl がOFFへの書き戻しを繰り返す。
+  consentLatched = true;
+  if (!writeControlFile({ enable: false })) writeControlFile({ enable: false });
   writeState();
   for (const client of wss?.clients || []) send(client, { t: "panic" });
 }
@@ -253,9 +300,7 @@ function startServer() {
       if (!message || typeof message !== "object") return;
       if (message.t === "pair") {
         const now = Date.now();
-        const codeOk = typeof message.code === "string"
-          && message.code.length === pairingCode.length
-          && crypto.timingSafeEqual(Buffer.from(message.code), Buffer.from(pairingCode));
+        const codeOk = timingSafeEqualString(message.code, pairingCode);
         if (now < pairLockUntil || now > pairExpiresAt || !codeOk) {
           if (now > pairExpiresAt) {
             rotatePairingCode();
@@ -305,9 +350,7 @@ function startServer() {
         return;
       }
       if (!authenticated || !pairedToken || Date.now() > tokenExpiresAt
-        || typeof message.token !== "string"
-        || message.token.length !== pairedToken.length
-        || !crypto.timingSafeEqual(Buffer.from(message.token), Buffer.from(pairedToken))
+        || !timingSafeEqualString(message.token, pairedToken)
         || origin !== pairedOrigin) return;
       // 入力以外のメッセージにも頻度制限を付ける。
       // panic/revokeは入力洪水の直後でも必ず通す。
@@ -414,7 +457,8 @@ function startServer() {
             holders.add(viewer);
             activeKeys.set(message.m.code, holders);
             // 本人のリピートは通し、他閲覧者の保持への相乗りでは重ねない。
-            if (first || repeat) windows?.sendKey(scan, true);
+            // ただしトグルキーのリピート再注入は状態を反転させるため捨てる。
+            if (first || (repeat && !isToggleKey(message.m.code))) windows?.sendKey(scan, true);
           } else if (holders.delete(viewer) && holders.size === 0) {
             activeKeys.delete(message.m.code);
             windows?.sendKey(scan, false);
@@ -517,8 +561,19 @@ function sendStateToAll() {
 function initializeControlAndTray() {
   const startAllowed = process.argv.includes("--allow-control")
     || process.env.ONEDISPLAY_ALLOW_CONTROL === "1";
-  safeWrite(controlFile, JSON.stringify({ enable: startAllowed }));
-  if (startAllowed) console.log("起動時オプションによりリモート操作を許可状態で開始します。");
+  // 前回プロセス分の enable/exit が残っていても引き継がないよう上書きする。
+  // 書けないまま起動すると古い同意・終了指示と区別できないため、リトライ
+  // しても失敗したら起動を中止する（fail-closed）。
+  if (!safeWrite(controlFile, JSON.stringify({ enable: startAllowed }))
+    && !safeWrite(controlFile, JSON.stringify({ enable: startAllowed }))) {
+    console.error("制御ファイルへ書き込めないため起動を中止します。");
+    process.exit(1);
+  }
+  controlInitialized = true;
+  if (startAllowed) {
+    consentLatched = false;
+    console.log("起動時オプションによりリモート操作を許可状態で開始します。");
+  }
 
   syncTrayControl();
   if (process.platform === "win32") {
@@ -533,7 +588,7 @@ function initializeControlAndTray() {
   setInterval(() => {
     if (process.platform !== "win32") return;
     const control = readJson(controlFile, {});
-    if (control.exit === true) {
+    if (exitLatched || control.exit === true) {
       // トレイ「終了」: 解放してプロセス自体を終える（待受を残さない）。
       panic();
       process.exit(0);

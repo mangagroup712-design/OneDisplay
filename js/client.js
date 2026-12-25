@@ -508,6 +508,19 @@ function revokeAll() {
   for (const id of new Set([...session.grants.keys(), ...session.pendingRequests])) revokeViewer(id);
 }
 
+// 切断（disconnected / failed）時に押下残留を残さない。grantはICE
+// 再起動用に保持し、キー/ボタンだけエージェント側で解放する。
+// ボタン解放は最後のカーソル位置で行い、画面中央へ跳ばさない。
+function releaseViewerInputs(id) {
+  const info = session?.viewerInfo.get(id);
+  if (info) info.keys?.clear();
+  const point = info?.lastPoint ?? { x: 0.5, y: 0.5 };
+  sendAgent({ t: "input", viewer: id, m: { t: "keysync", codes: [] } });
+  for (const btn of [0, 1, 2]) {
+    sendAgent({ t: "input", viewer: id, m: { t: "up", btn, x: point.x, y: point.y } });
+  }
+}
+
 function handleControlRequest(id) {
   const now = Date.now();
   if (session.requestCooldownUntil?.get(id) > now) return;
@@ -642,6 +655,11 @@ function receiveControlMessage(id, channelName, raw) {
       else peerState.keys.delete(message.code);
     } else if (message.t === "keysync") {
       peerState.keys = new Set(message.codes);
+    }
+    // 最後のカーソル位置を保持する。切断時のボタン解放を画面中央で
+    // 行うとカーソルが跳ぶため、解放座標に使う。
+    if (Number.isFinite(message.x) && Number.isFinite(message.y)) {
+      peerState.lastPoint = { x: message.x, y: message.y };
     }
     sendAgent({ t: "input", viewer: id, m: message });
     return;
@@ -797,7 +815,9 @@ async function addViewer(id) {
     fast: peer.createDataChannel("input-fast", { ordered: false, maxRetransmits: 0 }),
   };
   session.channels.set(id, channels);
-  session.viewerInfo.set(id, { viewport: null, caps: null, limits: {}, keys: new Set() });
+  session.viewerInfo.set(id, {
+    viewport: null, caps: null, limits: {}, keys: new Set(), lastPoint: { x: 0.5, y: 0.5 },
+  });
   const isCurrent = () => session?.peers.get(id) === peer;
   const meta = {
     candidateCount: 0,
@@ -939,20 +959,18 @@ async function addViewer(id) {
     }
     if (peer.connectionState === "closed") removeViewer(id);
     if (peer.connectionState === "disconnected") {
-      // 切断中は押下残留を残さない。grantはICE再起動用に保持し、
-      // キー/ボタンだけエージェント側で解放する。
-      const info = session?.viewerInfo.get(id);
-      if (info) info.keys?.clear();
-      sendAgent({ t: "input", viewer: id, m: { t: "keysync", codes: [] } });
-      for (const btn of [0, 1, 2]) {
-        sendAgent({ t: "input", viewer: id, m: { t: "up", btn, x: 0.5, y: 0.5 } });
-      }
+      releaseViewerInputs(id);
       window.clearTimeout(meta.disconnectTimer);
       meta.disconnectTimer = window.setTimeout(() => {
         if (isCurrent() && peer.connectionState === "disconnected") restartIce();
       }, 8_000);
     }
-    if (peer.connectionState === "failed") restartIce();
+    if (peer.connectionState === "failed") {
+      // disconnectedを経ずにfailedへ落ちる経路でも解放する。
+      // ICE再起動で復帰しても、押下が残留したままにならない。
+      releaseViewerInputs(id);
+      restartIce();
+    }
   };
 
   for (const track of stream.getTracks()) {
@@ -1324,11 +1342,11 @@ $("agent-code-input").addEventListener("keydown", (event) => {
 // （誤承認防止のため即承認はしない）。select/checkboxでもEnterで開始。
 for (const id of ["scope-mouse", "scope-keyboard", "scope-system"]) {
   $(id).addEventListener("keydown", (event) => {
-    if (event.key === "Enter") { event.preventDefault(); $("control-approve").focus(); }
+    if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); $("control-approve").focus(); }
   });
 }
 $("control-switch").addEventListener("keydown", (event) => {
-  if (event.key === "Enter") { event.preventDefault(); $("control-switch").click(); }
+  if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); $("control-switch").click(); }
 });
 for (const id of ["quality", "audio-input"]) {
   $(id)?.addEventListener("keydown", (event) => {

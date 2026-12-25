@@ -26,6 +26,7 @@ ctrl: host -> viewer
 input-reliable:
   {t:"down"|"up", btn:0|1|2, x, y}
   {t:"key", code, down}
+  {t:"keysync", codes:[code, ...]}
   {t:"wheel", dx, dy, x, y}
   {t:"text", s}
 
@@ -33,22 +34,28 @@ input-fast:
   {t:"move", x, y, seq}
 ```
 
+`keysync` は閲覧者の押下中キー集合を正としてエージェント側の保持状態と照合する同期メッセージです（keyup取りこぼし時の解放用）。空配列の `keysync` は解放系として、grant失効・取消後も通します。追加分は他閲覧者の保持キーとの和集合でシステムショートカット判定を再評価し、成立する場合は追加だけ見送ります。
+
 拒否理由は `disabled`、`no-pin`、`not-monitor`、`user-denied`、`limit` です。PINの有無、マスタースイッチ、共有対象の画面種別は共有側で判定し、閲覧側の申告を認可根拠にしません。入力は操作許可中かつエージェント接続中にだけ転送します。
 
 ## ページとローカルエージェント
 
-Phase B の WebSocket は `127.0.0.1:17655` に限定し、エージェントは単一起動のみとします（2つ目が別ポートで待ち受けると、ページの接続先と表示コードが食い違いペアリングできません）。pairコードはネイティブUIに表示し、ペアリング後はエージェント再起動まで有効なトークンを各メッセージに付けます。Origin/Host検証とOS側の明示的同意は、ブラウザー側の操作許可とは独立して必須です。
+Phase B の WebSocket で、エージェント（Node版・exe版とも）は `127.0.0.1:17655` のみで待ち受け、単一起動のみとします（2つ目が別ポートで待ち受けると、ページの接続先と表示コードが食い違いペアリングできません）。共有ページ側は互換のため接続候補として `17655`〜`17659` を順に試しますが、現行エージェントが応答するのは `17655` だけです。pairコード（6桁、10分有効、単回使用、失敗時は段階的ロック）はネイティブUIに表示し、ペアリング後は12時間有効（エージェント再起動でも失効）なトークンを各メッセージに付けます。Origin/Host検証とOS側の明示的同意は、ブラウザー側の操作許可とは独立して必須です。
 
 ```text
+agent -> page: {t:"hello", kind, version, caps:{scopes, grantTtl}}
 page -> agent: {t:"pair", code}
-agent -> page: {t:"paired", token}
-page -> agent: {t:"grant"|"revoke", viewer, token}
+agent -> page: {t:"paired", token} | {t:"pair-failed", reason}
+page -> agent: {t:"grant", viewer, scopes?, ttlMs?, gen?, token}
+agent -> page: {t:"grant-result", viewer, ok, reason, gen}
+page -> agent: {t:"revoke", viewer, token}
 page -> agent: {t:"input", viewer, m:<input-reliable|input-fast message>, token}
 page -> agent: {t:"list-displays", token}
-agent -> page: {t:"displays", list:[{id,name,x,y,w,h,dpi,virtual,primary}], token}
+agent -> page: {t:"displays", list:[{id,name,x,y,w,h,dpi,virtual,primary}]}
 page -> agent: {t:"set-target"|"resize", id, ...dimensions, token}
-agent -> page: {t:"resized", w, h, exact, token}
-agent -> page: {t:"status", state, detail?, token} | {t:"panic", token}
+agent -> page: {t:"resized", w, h, exact}
+agent -> page: {t:"status", state, detail?} | {t:"consent-off"} | {t:"panic"}
+page -> agent: {t:"panic", token}
 ```
 
-このWebSocket契約の実装・自動テストは未完了です。pair codeはネイティブUIからだけ取得し、Originに紐づくトークンはプロセス再起動で失効させます。未知の型、過大メッセージ、範囲外の値、頻度超過はエージェント側でも破棄します。
+このWebSocket契約はNode版（`agent/agent.mjs`）とexe版（`agent-exe/`）の両方に実装済みで、検証ロジックの自動テストは `tests/agent.test.mjs`（`npm run test:agent`）にあります。pair codeはネイティブUIからだけ取得し、Originに紐づくトークンは12時間またはプロセス再起動で失効します。未知の型、過大メッセージ、範囲外の値、頻度超過はエージェント側でも破棄します。解放系（`up`、key up、空の `keysync`）はgrant失効・取消後も通し、保持者本人の分だけ解放します。

@@ -96,7 +96,7 @@ test("fonts are Georgia headings and system sans body, no webfonts", () => {
 });
 
 test("service worker version bumped for the new shell", () => {
-  assert.match(sw, /const VERSION = "v45";/);
+  assert.match(sw, /const VERSION = "v46";/);
 });
 
 // --- Behavioural tests for the pure fullscreen decisions (not regex-only) ---

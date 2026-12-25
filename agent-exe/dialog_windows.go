@@ -67,7 +67,12 @@ var (
 	pairDialogHwnd uintptr
 	pairDialogCode string
 	pairClassOnce  sync.Once
-	pairCodeFont   uintptr
+	// フォントはプロセス寿命でキャッシュする（ダイアログ毎に
+	// CreateFontWして解放しないとGDIオブジェクトが漏れる）。
+	// 生成・参照は pairDialogMu 下で行い、ダイアログgoroutine間の
+	// データレースも避ける。
+	pairCodeFont  uintptr
+	pairCheckFont uintptr
 )
 
 func utf16Ptr(s string) *uint16 {
@@ -221,13 +226,16 @@ func showPairDialog(code string) {
 		codeLabel := createControl("STATIC", code,
 			ssLeft, 20, 42, 220, 48, hwnd, 0, hInstance)
 		if codeLabel != 0 {
+			pairDialogMu.Lock()
 			if pairCodeFont == 0 {
 				fontHeight := int32(-36)
 				pairCodeFont, _, _ = procCreateFontW.Call(
 					uintptr(fontHeight), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, 0)
 			}
-			if pairCodeFont != 0 {
-				procSendMessageW.Call(codeLabel, wmSetFont, pairCodeFont, 1)
+			codeFont := pairCodeFont
+			pairDialogMu.Unlock()
+			if codeFont != 0 {
+				procSendMessageW.Call(codeLabel, wmSetFont, codeFont, 1)
 			}
 		}
 		createControl("BUTTON", "コードをコピー",
@@ -239,11 +247,16 @@ func showPairDialog(code string) {
 		check := createControl("BUTTON", "リモート操作を許可する",
 			bsAutoCheck|wsTabStop, 20, 104, 360, 36, hwnd, idCheck, hInstance)
 		if check != 0 {
-			checkFontHeight := int32(-24)
-			bigFont, _, _ := procCreateFontW.Call(
-				uintptr(checkFontHeight), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, 0)
-			if bigFont != 0 {
-				procSendMessageW.Call(check, wmSetFont, bigFont, 1)
+			pairDialogMu.Lock()
+			if pairCheckFont == 0 {
+				checkFontHeight := int32(-24)
+				pairCheckFont, _, _ = procCreateFontW.Call(
+					uintptr(checkFontHeight), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, 0)
+			}
+			checkFont := pairCheckFont
+			pairDialogMu.Unlock()
+			if checkFont != 0 {
+				procSendMessageW.Call(check, wmSetFont, checkFont, 1)
 			}
 		}
 		if check != 0 && enabled {

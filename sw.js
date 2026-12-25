@@ -1,4 +1,4 @@
-const VERSION = "v45";
+const VERSION = "v46";
 const CACHE = `onedisplay-${VERSION}`;
 const SHELL = [
   "/", "/client.html", "/join.html", "/faq.html", "/404.html",
@@ -44,14 +44,32 @@ self.addEventListener("activate", (event) => {
   })());
 });
 
+// キャッシュキーはクエリを落として正規化する。部屋番号付きURL
+// （/join.html?room=…）をそのままキーにすると、部屋番号がキャッシュに
+// 残り続ける上、クエリ違いでシェルが重複する。
+function cacheKey(request) {
+  const url = new URL(request.url);
+  url.search = "";
+  url.hash = "";
+  return url.href;
+}
+
 async function networkFirst(request) {
   const cache = await caches.open(CACHE);
+  const key = cacheKey(request);
   try {
     const res = await fetch(request);
-    if (res.ok) await cache.put(request, (await clean(res)).clone());
-    return res;
+    if (res.ok) {
+      await cache.put(key, (await clean(res)).clone());
+      return res;
+    }
+    // 404/500をそのまま返すと、キャッシュ済みシェルがあるのに
+    // エラーページで起動してしまう。ヒット時はキャッシュを使う。
+    // ヒットしなければ元のエラー応答を返す（未知パスの404を隠さない）。
+    const hit = await cache.match(key);
+    return hit || res;
   } catch {
-    const hit = await cache.match(request, { ignoreSearch: true });
+    const hit = await cache.match(key);
     if (hit) return hit;
     // 未知パスの遷移をトップで誤魔化さず404を返す。
     if (request.mode === "navigate") {
@@ -64,10 +82,11 @@ async function networkFirst(request) {
 
 async function staleWhileRevalidate(request) {
   const cache = await caches.open(CACHE);
-  const hit = await cache.match(request);
+  const key = cacheKey(request);
+  const hit = await cache.match(key);
   const update = fetch(request)
     .then(async (res) => {
-      if (res.ok) await cache.put(request, (await clean(res)).clone());
+      if (res.ok) await cache.put(key, (await clean(res)).clone());
       return res;
     })
     .catch(() => hit);

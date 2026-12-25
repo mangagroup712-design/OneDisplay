@@ -57,8 +57,13 @@ export function parseJsonConfig(raw, fallback) {
   }
 }
 
-export function resolveControlConsent(current, config, now, timeoutMs) {
+// latched: panic/期限切れ後にファイルへ enable:false を書けなかった等で、
+// 古い enable:true が残っている疑いがある状態。ファイル側で一度
+// enable!=true を観測する（false→true の遷移を新たに見る）まで再有効化
+// しない。そうしないと書き込み失敗のたびに同意が復活してしまう。
+export function resolveControlConsent(current, config, now, timeoutMs, latched = false) {
   if (config.enable !== true) return { enabled: false, expiresAt: 0, expired: false };
+  if (latched) return { enabled: false, expiresAt: 0, expired: false };
   if (current.enabled) {
     if (current.expiresAt > now) return { ...current, expired: false };
     return { enabled: false, expiresAt: 0, expired: true };
@@ -153,6 +158,20 @@ export function isSystemKey(code, activeKeys) {
   return isSystemChord(new Set([...activeKeys, code]));
 }
 
+// トグルキーはdownリピートを再注入すると押下のたびに状態が反転する
+// ため、最初のdownだけ注入しリピートは捨てる。
+export function isToggleKey(code) {
+  return code === "CapsLock" || code === "NumLock" || code === "ScrollLock";
+}
+
+// text注入は修飾キー保持中だと Alt+F / Win+文字 等のショートカットに
+// 化け得る。system権限がない限り、Alt/Ctrl/Meta保持中のtextは通さない
+// （Shiftは大文字化のみでchordにならないため対象外）。
+export function hasChordModifier(keys) {
+  return ["AltLeft", "AltRight", "ControlLeft", "ControlRight", "MetaLeft", "MetaRight"]
+    .some((code) => keys.has(code));
+}
+
 // 解放系（up / key up）は権限外でも通し、押下残留を防ぐ。
 export function inputAllowedByScopes(grant, message, activeKeys) {
   if (!grant || !message) return false;
@@ -164,7 +183,9 @@ export function inputAllowedByScopes(grant, message, activeKeys) {
       && (!isSystemChord(new Set([...activeKeys, ...message.codes])) || grant.system === true);
   }
   if (["move", "down", "wheel"].includes(message.t)) return grant.mouse === true;
-  if (message.t === "text") return grant.keyboard === true;
+  if (message.t === "text") {
+    return grant.keyboard === true && (!hasChordModifier(activeKeys) || grant.system === true);
+  }
   if (message.t === "key") {
     return grant.keyboard === true && (!isSystemKey(message.code, activeKeys) || grant.system === true);
   }

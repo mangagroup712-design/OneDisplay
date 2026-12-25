@@ -72,7 +72,8 @@ for (const target of targets) {
     assert.deepEqual(await hostEvents.nextMessage(), { type: "leave", id: viewers[0].id });
     assert.equal((await request("/api/join", { room, pin: "123456" })).status, 200);
 
-    for (let attempt = 0; attempt < 5; attempt++) {
+    // 満員409もjoin-failに記録されるため、誤PINは4回で上限5回に達する (B2-01)
+    for (let attempt = 0; attempt < 4; attempt++) {
       const failedJoin = await request("/api/join", { room, pin: "000000" });
       assert.equal(failedJoin.status, 403);
     }

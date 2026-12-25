@@ -1,7 +1,8 @@
 // OneDisplay native agent: portable single-executable build.
 //
 // Double-click to run; no installation and no runtime dependencies.
-// It listens on 127.0.0.1:17655-17659, pairs with the OneDisplay host page
+// It listens on 127.0.0.1:17655 only (the host page probes 17655-17659
+// as connection candidates for compatibility), pairs with the host page
 // using a 6-digit code, and injects input only while the local user has
 // explicitly allowed remote control (pairing dialog checkbox, tray
 // menu, or --allow-control).
@@ -476,6 +477,20 @@ func isSystemChord(keys map[string]bool) bool {
 	return ctrl && alt && keys["Delete"]
 }
 
+// isToggleKey はdownリピートを再注入すると状態が反転するキー。
+// 最初のdownだけ注入しリピートは捨てる。
+func isToggleKey(code string) bool {
+	return code == "CapsLock" || code == "NumLock" || code == "ScrollLock"
+}
+
+// hasChordModifier はtext注入が Alt+F / Win+文字 等のショートカットに
+// 化け得る修飾キー保持状態か。Shiftは大文字化のみで対象外。
+func hasChordModifier(keys map[string]bool) bool {
+	return keys["AltLeft"] || keys["AltRight"] ||
+		keys["ControlLeft"] || keys["ControlRight"] ||
+		keys["MetaLeft"] || keys["MetaRight"]
+}
+
 // wheelUnitsLocked は wheel delta（ピクセル相当、100=1ノッチ）を
 // Windows の整数単位（120=1ノッチ）へ変換し、端数を次回へ持ち越す。
 // 細かい delta を毎回切り捨てると、ゆっくりしたスクロールが消えたり
@@ -545,6 +560,11 @@ func (a *agent) handleInput(c *wsConn, token, viewer string, raw json.RawMessage
 			}
 		case "text":
 			if !grant.keyboard {
+				return
+			}
+			// 修飾キー保持中のtextはショートカットに化け得るため、
+			// system権限がない限り通さない。
+			if !grant.system && hasChordModifier(a.heldKeyUnionLocked("")) {
 				return
 			}
 		case "keysync":
@@ -638,7 +658,8 @@ func (a *agent) handleInput(c *wsConn, token, viewer string, raw json.RawMessage
 			holders[viewer] = true
 			a.activeKeys[m.Code] = holders
 			// 本人のリピートは通し、他閲覧者の保持への相乗りでは重ねない。
-			if first || repeat {
+			// ただしトグルキーのリピート再注入は状態を反転させるため捨てる。
+			if first || (repeat && !isToggleKey(m.Code)) {
 				platformSendKey(scan, true)
 			}
 		} else if holders[viewer] {

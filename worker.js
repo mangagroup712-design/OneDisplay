@@ -19,9 +19,14 @@ const maxPreWork = 128;
 const maxUnauthPreWork = 64;
 // PBKDF2は直列キューの外で並行実行するため、同時実行数にも上限を設ける。
 const maxPinWork = 8;
-// SSEの内部バッファ上限（チャンク数）。接続直後にキュー済みを流せる程度に
-// 大きく、滞留しても無制限には積まない程度に小さくする。
-const sseHighWaterMark = 16;
+// SSEの内部バッファ上限（チャンク数）。大きいと無信号ゾンビでも
+// heartbeatが何分も積み上がってからでないと背圧判定に入らないため、
+// 小さくして未消化チャンクを早く検出する（残りは部屋キューに保持し、
+// pullのたびに補充する）。
+const sseHighWaterMark = 4;
+// 未消化チャンク（enqueue後にpullが来ていない）がこの時間残ったら
+// 読み手停止とみなして切断する。
+const sseStallMs = 60_000;
 // RateLimiter（バケット別DO）の直列キュー上限。超過は429でfail-closed。
 const maxRateQueue = 256;
 
@@ -217,6 +222,13 @@ export class Room {
     }).catch((error) => {
       console.error("Could not flush queued signaling messages:", error);
     });
+  }
+
+  // SSEへenqueueし、未消化時間の追跡を始める。pullで消化が進んだら
+  // pull側でpendingSinceを消す。enqueue失敗は例外として呼び出し側へ。
+  enqueueChunk(connection, chunk) {
+    connection.controller.enqueue(chunk);
+    if (!connection.pendingSince) connection.pendingSince = Date.now();
   }
 
   async guard(fn) {
@@ -524,9 +536,12 @@ export class Room {
           previous.finish();
           try { previous.controller.close(); } catch {}
         }
-        const connection = { id: connectionId, controller, heartbeat: null, finish: finishStream, stallCount: 0 };
+        const connection = {
+          id: connectionId, controller, heartbeat: null, finish: finishStream,
+          stallCount: 0, pendingSince: null,
+        };
         this.connections.set(key, connection);
-        controller.enqueue(encoder.encode("retry: 1000\n\n"));
+        this.enqueueChunk(connection, encoder.encode("retry: 1000\n\n"));
         this.scheduleFlush(key, connectionId);
         connection.heartbeat = setInterval(() => {
           if (this.connections.get(key)?.id !== connectionId) return;
@@ -544,6 +559,13 @@ export class Room {
             queueDisconnect();
             return;
           }
+          // 未消化チャンクが長く残る接続は読み手停止とみなして切断する。
+          // 信号が無くてもheartbeat自体が追跡対象になるため、無信号
+          // ゾンビでも検出できる。
+          if (connection.pendingSince && Date.now() - connection.pendingSince >= sseStallMs) {
+            queueDisconnect();
+            return;
+          }
           // 背圧中はheartbeatを積まない（キュー済みsignalを追い越さない）。
           // ただし背圧が続く滞留接続はゾンビ化させず切断する（約60秒）。
           if (desiredSize <= 0) {
@@ -552,7 +574,7 @@ export class Room {
           }
           connection.stallCount = 0;
           try {
-            controller.enqueue(encoder.encode(": ka\n\n"));
+            this.enqueueChunk(connection, encoder.encode(": ka\n\n"));
           } catch {
             queueDisconnect();
           }
@@ -562,7 +584,10 @@ export class Room {
       },
       pull: () => {
         const current = this.connections.get(key);
-        if (current?.id === connectionId) current.stallCount = 0;
+        if (current?.id === connectionId) {
+          current.stallCount = 0;
+          current.pendingSince = null;
+        }
         this.scheduleFlush(key, connectionId);
       },
       cancel: () => {
@@ -627,7 +652,7 @@ export class Room {
       }
       if (desiredSize <= 0) break;
       try {
-        connection.controller.enqueue(eventFrame(queue[0]));
+        this.enqueueChunk(connection, eventFrame(queue[0]));
       } catch {
         await this.disconnect(key, connectionId, { room, mode: "error" });
         return;
@@ -692,7 +717,7 @@ export class Room {
         await this.disconnect(key, connection.id, { room, mode: "error" });
       } else if (queue.length === 0 && desiredSize > 0) {
         try {
-          connection.controller.enqueue(eventFrame(message));
+          this.enqueueChunk(connection, eventFrame(message));
           return;
         } catch {
           await this.disconnect(key, connection.id, { room, mode: "error" });
@@ -810,12 +835,21 @@ export class RateLimiter {
     const bucket = (request.headers.get("x-limit-bucket") || "host").slice(0, 32);
     const limit = Math.min(5000, Math.max(1, Number(request.headers.get("x-limit-count")) || 10));
     const ipKey = await digest(`${bucket}:${request.headers.get("x-client-ip") || "unknown"}`);
-    const peek = request.headers.get("x-limit-peek") === "1";
+    // mode: record=即時記録 / peek=確認のみ / reserve=仮予約（結果が
+    // 失敗ならcommitで確定、成功ならreleaseで解放）。仮予約は処理中の
+    // 並行リクエストにも上限を効かせるためのもの（部屋走査対策）。
+    const mode = request.headers.get("x-limit-mode")
+      || (request.headers.get("x-limit-peek") === "1" ? "peek" : "record");
+    const reservationId = request.headers.get("x-limit-reservation") || "";
+    if (!["record", "peek", "reserve", "commit", "release"].includes(mode)
+      || (["reserve", "commit", "release"].includes(mode) && !/^[0-9a-f]{16,64}$/.test(reservationId))) {
+      return json(400, { ok: false, error: "invalid rate limit request" });
+    }
     if (this.opQueueLength >= maxRateQueue) {
       return json(429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" });
     }
     this.opQueueLength++;
-    const run = this.opQueue.then(() => this.check(bucket, limit, ipKey, peek));
+    const run = this.opQueue.then(() => this.check(bucket, limit, ipKey, mode, reservationId));
     this.opQueue = run.then(
       () => { this.opQueueLength--; },
       () => { this.opQueueLength--; },
@@ -823,7 +857,7 @@ export class RateLimiter {
     return run;
   }
 
-  async check(bucket, limit, ipKey, peek = false) {
+  async check(bucket, limit, ipKey, mode = "record", reservationId = "") {
     const now = Date.now();
     const storageKey = `rates:${bucket}`;
     const rates = await this.state.storage.get(storageKey) || {};
@@ -832,23 +866,103 @@ export class RateLimiter {
       if (entry.until <= now) {
         delete rates[key];
         dirty = true;
+        continue;
+      }
+      if (Array.isArray(entry.pending) && entry.pending.length) {
+        const alive = entry.pending.filter((pending) => pending.expires > now);
+        if (alive.length !== entry.pending.length) {
+          entry.pending = alive;
+          dirty = true;
+        }
+      }
+      // 仮予約だけの記録が解放・失効したら容量を占有させない。
+      if (!entry.count && !(entry.pending?.length)) {
+        delete rates[key];
+        dirty = true;
       }
     }
-    const current = rates[ipKey];
-    if (current && current.until > now && current.count >= limit) {
-      // 無変更（期限切れ削除なし）ならputしない。
-      if (dirty) await this.state.storage.put(storageKey, rates);
+    const save = async () => { if (dirty) await this.state.storage.put(storageKey, rates); };
+    const tooMany = async () => {
+      await save();
       return json(429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" });
+    };
+    // 新規記録で容量上限に達したら、新規IPを一律拒否せず最古の記録を
+    // 追い出す（仮予約中の記録は後回しにする）。
+    const ensureCapacity = () => {
+      if (rates[ipKey]) return;
+      while (Object.keys(rates).length >= 2048) {
+        let oldestKey = null;
+        let oldestUntil = Infinity;
+        let oldestPendingKey = null;
+        let oldestPendingUntil = Infinity;
+        for (const [key, entry] of Object.entries(rates)) {
+          if (entry.pending?.length) {
+            if (entry.until < oldestPendingUntil) {
+              oldestPendingUntil = entry.until;
+              oldestPendingKey = key;
+            }
+          } else if (entry.until < oldestUntil) {
+            oldestUntil = entry.until;
+            oldestKey = key;
+          }
+        }
+        const evictKey = oldestKey ?? oldestPendingKey;
+        if (!evictKey) break;
+        delete rates[evictKey];
+        dirty = true;
+      }
+    };
+    let current = rates[ipKey];
+
+    if (mode === "commit" || mode === "release") {
+      if (current?.pending?.length) {
+        const before = current.pending.length;
+        current.pending = current.pending.filter((pending) => pending.id !== reservationId);
+        if (current.pending.length !== before) dirty = true;
+      }
+      if (mode === "release") {
+        if (current && !current.count && !current.pending?.length) {
+          delete rates[ipKey];
+          dirty = true;
+        }
+        await save();
+        return json(200, { ok: true });
+      }
+      // commit: 仮予約が失効・追い出し済みでも失敗として記録する。
+      ensureCapacity();
+      current = rates[ipKey];
+      if (!current) {
+        rates[ipKey] = { count: 1, until: now + 60_000, pending: [] };
+      } else {
+        current.count = (current.count || 0) + 1;
+      }
+      dirty = true;
+      await save();
+      return json(200, { ok: true });
     }
-    if (!current && Object.keys(rates).length >= 2048) {
-      // 有効な記録を押し流して制限を回避させない。
-      if (dirty) await this.state.storage.put(storageKey, rates);
-      return json(429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" });
+
+    const used = current ? (current.count || 0) + (current.pending?.length || 0) : 0;
+    if (used >= limit) return tooMany();
+    if (mode === "peek") {
+      await save();
+      return json(200, { ok: true });
     }
-    if (peek) return json(200, { ok: true });
-    if (!current || current.until <= now) rates[ipKey] = { count: 1, until: now + 60_000 };
-    else current.count++;
-    await this.state.storage.put(storageKey, rates);
+    ensureCapacity();
+    current = rates[ipKey];
+    if (!current) {
+      current = { count: 0, until: now + 60_000, pending: [] };
+      rates[ipKey] = current;
+    }
+    if (mode === "reserve") {
+      current.pending ??= [];
+      current.pending.push({ id: reservationId, expires: now + 60_000 });
+      // 失敗記録が無い間は仮予約の寿命に合わせてウィンドウを延ばす。
+      if (!current.count) current.until = Math.max(current.until, now + 60_000);
+    } else {
+      current.count = (current.count || 0) + 1;
+    }
+    dirty = true;
+    await save();
     return json(200, { ok: true });
   }
 }
@@ -869,19 +983,68 @@ export default {
         }));
       }
     }
-    return addSecurityHeaders(await env.ASSETS.fetch(request));
+    const assetResponse = await env.ASSETS.fetch(request);
+    return addSecurityHeaders(assetResponse, {
+      cacheControl: needsNoCache(url, assetResponse) ? "no-cache" : null,
+    });
   },
 };
+
+// HTML/JS/CSS/sw.js/manifestは更新を即時反映させるため、静的アセット
+// 側の既定に頼らずCache-Control: no-cacheをコードで保証する。
+// 拡張子なしのページ（html_handlingのリダイレクト先等）はContent-Type
+// でも判定する。画像・アイコン等は対象外で従来どおりキャッシュ可。
+function needsNoCache(url, response) {
+  if (url.pathname === "/" || url.pathname === "/manifest.json") return true;
+  if (/\.(?:html|js|css)$/i.test(url.pathname)) return true;
+  const type = String(response.headers.get("content-type") || "").toLowerCase();
+  return type.startsWith("text/html")
+    || type.startsWith("text/css")
+    || type.startsWith("text/javascript")
+    || type.startsWith("application/javascript")
+    || type.startsWith("application/manifest+json");
+}
 
 function clientIpKey(request) {
   const ip = request.headers.get("CF-Connecting-IP") || "unknown";
   if (!ip.includes(":")) return ip;
   // IPv6は/64単位で集約し、アドレス回転で制限を回避させない。
-  const head = ip.split("::")[0].split(":").filter(Boolean);
-  return `${head.slice(0, 4).join(":")}::/64`;
+  // ゼロ圧縮（::）の位置でキーが割れないよう8グループへ展開してから
+  // 先頭4グループでキーを作る。IPv4-mapped（::ffff:a.b.c.d）は
+  // 素のIPv4と同じキーに寄せる。
+  let text = ip.toLowerCase().split("%")[0];
+  if (text.includes(".")) {
+    const cut = text.lastIndexOf(":");
+    const octets = text.slice(cut + 1).split(".").map(Number);
+    if (cut < 0 || octets.length !== 4
+      || octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)) {
+      return ip;
+    }
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    text = `${text.slice(0, cut)}:${hi}:${lo}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return ip;
+  const parseGroups = (part) => (part === "" ? [] : part.split(":"));
+  const head = parseGroups(halves[0]);
+  const tail = halves.length === 2 ? parseGroups(halves[1]) : [];
+  if (halves.length === 1 && head.length !== 8) return ip;
+  if (head.length + tail.length > 8) return ip;
+  const groups = [
+    ...head,
+    ...Array(8 - head.length - tail.length).fill("0"),
+    ...tail,
+  ].map((group) => (/^[0-9a-f]{1,4}$/.test(group) ? parseInt(group, 16) : NaN));
+  if (groups.some((group) => Number.isNaN(group))) return ip;
+  if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
+    return `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`;
+  }
+  const prefix = groups.slice(0, 4).map((group) => group.toString(16).padStart(4, "0"));
+  return `${prefix.join(":")}::/64`;
 }
 
-async function checkRateLimit(env, request, bucket, count, peek = false) {
+async function checkRateLimit(env, request, bucket, count, { mode = "record", reservationId = "" } = {}) {
   // バケットごとにDOを分割し、signalの滞留がhost/join等の判定を塞がない
   // ようにする。旧単一DOの記録は60秒ウィンドウのため移行不要で失効する。
   const limiter = env.LIMITERS.get(env.LIMITERS.idFromName(`rate-limits:${bucket}`));
@@ -891,7 +1054,8 @@ async function checkRateLimit(env, request, bucket, count, peek = false) {
       "x-client-ip": clientIpKey(request),
       "x-limit-bucket": bucket,
       "x-limit-count": String(count),
-      ...(peek ? { "x-limit-peek": "1" } : {}),
+      "x-limit-mode": mode,
+      ...(reservationId ? { "x-limit-reservation": reservationId } : {}),
     },
   });
 }
@@ -929,10 +1093,32 @@ async function routeApi(request, url, env) {
     const allowed = await checkRateLimit(env, request, rule[0], rule[1]);
     if (!allowed.ok) return allowed;
   }
-  if (url.pathname === "/api/join") {
-    // 失敗だけを数えるバケット。存在しない部屋への走査を止める。
-    const failed = await checkRateLimit(env, request, "join-fail", 5, true);
-    if (!failed.ok) return failed;
+  // 失敗だけを数えるバケットを、処理前に仮予約する。存在確認
+  // （/api/room）も部屋走査に使えるため同じ対象にする。仮予約中は
+  // 並行リクエストも上限に数え、結果が失敗（不存在・403/404/409/429）
+  // ならcommitで確定、成功ならreleaseで解放する。peek後に記録する
+  // 方式だと並行走査で上限を超えられるため仮予約化した。
+  let failReservation = null;
+  const settleFailReservation = async (commit) => {
+    if (!failReservation) return;
+    const reservationId = failReservation;
+    failReservation = null;
+    try {
+      await checkRateLimit(env, request, "join-fail", 5, {
+        mode: commit ? "commit" : "release",
+        reservationId,
+      });
+    } catch (error) {
+      console.error("Could not settle a join-fail reservation:", error);
+    }
+  };
+  if (url.pathname === "/api/join" || url.pathname === "/api/room") {
+    failReservation = randomHex(16);
+    const reserved = await checkRateLimit(env, request, "join-fail", 5, {
+      mode: "reserve",
+      reservationId: failReservation,
+    });
+    if (!reserved.ok) return reserved;
   }
   if (url.pathname === "/api/host" && request.method === "POST") {
     const allowed = await checkRateLimit(env, request, "host", 10);
@@ -957,35 +1143,54 @@ async function routeApi(request, url, env) {
     return json(503, { error: "部屋を作成できませんでした。もう一度お試しください" });
   }
 
-  let body = null;
-  if (request.method !== "GET" && request.method !== "HEAD") body = await readJson(request);
-  const room = request.method === "GET"
-    ? url.searchParams.get("room") || ""
-    : typeof body?.room === "string" ? body.room : "";
-  if (!roomPattern.test(room)) {
-    if (url.pathname === "/api/room") return json(200, { exists: false });
-    if (url.pathname === "/api/join") await checkRateLimit(env, request, "join-fail", 5);
-    return json(404, { error: "部屋が見つかりません" });
+  try {
+    let body = null;
+    if (request.method !== "GET" && request.method !== "HEAD") body = await readJson(request);
+    const room = request.method === "GET"
+      ? url.searchParams.get("room") || ""
+      : typeof body?.room === "string" ? body.room : "";
+    if (!roomPattern.test(room)) {
+      if (url.pathname === "/api/room") {
+        // 形式不正は存在情報を返さないため失敗に数えない。
+        await settleFailReservation(false);
+        return json(200, { exists: false });
+      }
+      await settleFailReservation(true);
+      return json(404, { error: "部屋が見つかりません" });
+    }
+    const stub = env.ROOMS.get(env.ROOMS.idFromName(room));
+    const headers = new Headers(request.headers);
+    headers.delete("content-length");
+    headers.delete("content-encoding");
+    headers.delete("host");
+    headers.set("x-client-ip", clientIpKey(request));
+    const target = new URL(url.pathname + url.search, "https://room.internal");
+    const options = { method: request.method, headers };
+    if (body !== null) options.body = JSON.stringify(body);
+    const response = await stub.fetch(target.toString(), options);
+    if (url.pathname === "/api/join") {
+      // 満員・状態変化（409）とロックアウト（429）も失敗として確定する。
+      await settleFailReservation([403, 404, 409, 429].includes(response.status));
+    } else if (url.pathname === "/api/room") {
+      let exists = false;
+      if (response.status === 200) {
+        exists = await response.clone().json().then((data) => data?.exists === true, () => false);
+      }
+      // 不存在応答だけを失敗として確定し、存在確認の成功では解放する
+      // （過去の失敗記録は消さない）。503等の非判定応答も解放する。
+      await settleFailReservation(response.status === 200 && !exists);
+    }
+    return response;
+  } catch (error) {
+    await settleFailReservation(false);
+    throw error;
   }
-  const stub = env.ROOMS.get(env.ROOMS.idFromName(room));
-  const headers = new Headers(request.headers);
-  headers.delete("content-length");
-  headers.delete("content-encoding");
-  headers.delete("host");
-  headers.set("x-client-ip", clientIpKey(request));
-  const target = new URL(url.pathname + url.search, "https://room.internal");
-  const options = { method: request.method, headers };
-  if (body !== null) options.body = JSON.stringify(body);
-  const response = await stub.fetch(target.toString(), options);
-  if (url.pathname === "/api/join" && (response.status === 403 || response.status === 404)) {
-    await checkRateLimit(env, request, "join-fail", 5);
-  }
-  return response;
 }
 
-function addSecurityHeaders(response) {
+function addSecurityHeaders(response, { cacheControl = null } = {}) {
   const headers = new Headers(response.headers);
   for (const [name, value] of Object.entries(securityHeaders)) headers.set(name, value);
+  if (cacheControl) headers.set("Cache-Control", cacheControl);
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,

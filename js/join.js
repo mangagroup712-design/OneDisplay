@@ -38,6 +38,31 @@ function fullscreenBlocksInput() {
 function actualFullscreen() {
   return document.fullscreenElement === viewerPanel || Boolean(video.webkitDisplayingFullscreen);
 }
+// 全画面案内の既定文言（join.htmlの初期表示）。Keyboard Lock取得失敗の
+// 案内を、後で取得成功したらここへ戻すために保持する。
+const defaultFsHintText = $("fs-hint")?.textContent ?? "";
+// 端末・対応状況に合わせた既定の終了案内へ戻す。lockだけでなくunlockも
+// 無ければKeyboard Lockは使えない（syncKeyboardLockが早期returnする）ため、
+// 対応判定は両方そろっている場合だけにする。
+function setDefaultFsHint() {
+  const hint = $("fs-hint");
+  if (!hint) return;
+  if (/iPhone|iPad|iPod/.test(navigator.userAgent)
+    || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)) {
+    hint.textContent = "全画面中は閲覧専用です（操作は全画面を出てから）。終了はシステムジェスチャ、または標準コントロールで行ってください。";
+  } else if (!hasFinePointer()) {
+    hint.textContent = "全画面中は閲覧専用です（操作は全画面を出てから）。終了はEscキー、またはOS／ブラウザーのシステムジェスチャで行ってください。";
+  } else if (!navigator.keyboard?.lock || !navigator.keyboard?.unlock) {
+    hint.textContent = "PCで操作許可中は全画面でも操作できます。ただしこのブラウザはKeyboard Lock非対応のため、Esc・Windowsキーは共有側へ送られずローカルで効きます。全画面の終了はF11キーです。操作許可がない場合の全画面は閲覧専用です。";
+  } else {
+    hint.textContent = defaultFsHintText;
+  }
+}
+function showKeyboardLockFailureHint() {
+  // 無言で諦めない。Esc/Windowsキーが共有側へ行かないことを案内する。
+  const hint = $("fs-hint");
+  if (hint) hint.textContent = "このブラウザではKeyboard Lockを取得できませんでした。全画面中も操作はできますが、Esc・Windowsキーは共有側へ送られずローカルで効きます。全画面の終了はF11キーです。";
+}
 // Keyboard Lock: 操作ON＋PC＋全画面の間だけEsc・Windowsキー等を奪い、
 // 共有側へ全振りする。F11はロック対象外で全画面解除の出口にする。
 // 非対応ブラウザ・取得失敗時はロックなしで操作だけ続ける。
@@ -45,12 +70,24 @@ function syncKeyboardLock() {
   const want = fullscreenControlActive() && controlScopes.has("keyboard")
     && document.fullscreenElement === viewerPanel;
   const keyboard = navigator.keyboard;
-  if (!keyboard?.lock || !keyboard?.unlock) return;
+  if (!keyboard?.lock || !keyboard?.unlock) {
+    if (want) setDefaultFsHint();
+    return;
+  }
   if (want && !keyboardLockHeld) {
     keyboardLockHeld = true;
     let lockPromise;
-    try { lockPromise = keyboard.lock(KEYBOARD_LOCK_KEYS); } catch { keyboardLockHeld = false; return; }
+    try {
+      lockPromise = keyboard.lock(KEYBOARD_LOCK_KEYS);
+    } catch {
+      // 同期throwでも無言にしない（Promise rejectと同じ案内を出す）。
+      keyboardLockHeld = false;
+      showKeyboardLockFailureHint();
+      return;
+    }
     Promise.resolve(lockPromise).then(() => {
+      // 取得できたので、過去の失敗案内が残っていれば既定へ戻す。
+      setDefaultFsHint();
       // 取得完了時点で条件が崩れていたら即解除する。
       if (!fullscreenControlActive() || !controlScopes.has("keyboard")
         || document.fullscreenElement !== viewerPanel) {
@@ -59,9 +96,7 @@ function syncKeyboardLock() {
       }
     }).catch(() => {
       keyboardLockHeld = false;
-      // 無言で諦めない。Esc/Windowsキーが共有側へ行かないことを案内する。
-      const hint = $("fs-hint");
-      if (hint) hint.textContent = "このブラウザではKeyboard Lockを取得できませんでした。全画面中も操作はできますが、Esc・Windowsキーは共有側へ送られずローカルで効きます。全画面の終了はF11キーです。";
+      showKeyboardLockFailureHint();
     });
   } else if (!want && keyboardLockHeld) {
     keyboardLockHeld = false;
@@ -166,23 +201,64 @@ function setStatus(message) {
   $("status").textContent = message;
 }
 
-// 文字入力は200文字チャンクで、受信側レート制限（200件/秒）に
+// 文字入力は最大200コード単位のチャンクで、受信側レート制限（200件/秒）に
 // 当たらないよう間隔を空けて送る。大量ペーストの中抜け防止。
-const textSendQueue = [];
-let textSendTimer = 0;
-function sendTextChunked(text) {
-  for (let offset = 0; offset < text.length; offset += 200) {
-    textSendQueue.push(text.slice(offset, offset + 200));
+// チャンクが滞留している間は、後続のキー・クリック・wheel等も同じ
+// キューへ直列化する。追い越すと、貼り付け完了前にEnter確定や
+// フォーカス移動が先行して入力先がずれるため。moveだけはカーソル
+// 位置のみで順序が結果を変えず、滞留させると大きく遅れるので対象外。
+// 送信待ちテキストには総量上限を設け、超過分は黙って捨てず明示する。
+const MAX_QUEUED_TEXT_UNITS = 100_000;
+const inputSendQueue = [];
+let inputSendTimer = 0;
+let queuedTextUnits = 0;
+// 画面側ポインタ状態（mouseButtons/touches）のクリア口。実体は
+// installScreenControls のクロージャにあるため、ここへ公開してもらう。
+// 解放時に消さないと、次回の同じボタンのdownが抑止されたり、
+// タッチ数がずれたまま残る。
+let clearScreenPointerState = () => {};
+
+function pumpInputQueue() {
+  if (inputSendTimer) return;
+  const message = inputSendQueue.shift();
+  if (!message) return;
+  if (message.t === "text") {
+    queuedTextUnits = Math.max(0, queuedTextUnits - message.s.length);
   }
-  if (textSendTimer) return;
-  const pump = () => {
-    textSendTimer = 0;
-    const chunk = textSendQueue.shift();
-    if (chunk === undefined) return;
-    sendInput({ t: "text", s: chunk });
-    if (textSendQueue.length) textSendTimer = window.setTimeout(pump, 8);
-  };
-  pump();
+  dispatchInput(message);
+  if (inputSendQueue.length) {
+    inputSendTimer = window.setTimeout(() => {
+      inputSendTimer = 0;
+      pumpInputQueue();
+    }, 8);
+  }
+}
+
+function sendTextChunked(text) {
+  let chunk = "";
+  let acceptedUnits = 0;
+  let droppedChars = 0;
+  // コードポイント境界で分割する。UTF-16単位で切るとサロゲートペア
+  // （絵文字等）がチャンク境界で分断され、文字化けする。
+  for (const char of text) {
+    if (droppedChars > 0
+      || queuedTextUnits + acceptedUnits + char.length > MAX_QUEUED_TEXT_UNITS) {
+      droppedChars++;
+      continue;
+    }
+    if (chunk.length + char.length > 200) {
+      inputSendQueue.push({ t: "text", s: chunk });
+      chunk = "";
+    }
+    chunk += char;
+    acceptedUnits += char.length;
+  }
+  if (chunk) inputSendQueue.push({ t: "text", s: chunk });
+  queuedTextUnits += acceptedUnits;
+  if (droppedChars > 0) {
+    showBanner(`貼り付けが長すぎるため、送信待ち上限（${MAX_QUEUED_TEXT_UNITS.toLocaleString()}文字）を超えた${droppedChars.toLocaleString()}文字は送信しませんでした。残りは分けて貼り付けてください。`);
+  }
+  pumpInputQueue();
 }
 
 function sendOnChannel(name, message) {
@@ -192,23 +268,43 @@ function sendOnChannel(name, message) {
 
 let heldButtons = 0;
 
-function sendInput(message, channel = "reliable") {
-  if (!controlGranted) return;
+function inputGateAllows(message) {
+  if (!controlGranted) return false;
   // H4権限分離（最終判定はエージェント側。ここは無駄送信の抑止）。
   const releaseOnly = isReleaseOnlyInput(message);
   if (!releaseOnly) {
-    if (["move", "down", "wheel"].includes(message.t) && !controlScopes.has("mouse")) return;
-    if ((message.t === "key" || message.t === "text" || message.t === "keysync") && !controlScopes.has("keyboard")) return;
+    if (["move", "down", "wheel"].includes(message.t) && !controlScopes.has("mouse")) return false;
+    if ((message.t === "key" || message.t === "text" || message.t === "keysync") && !controlScopes.has("keyboard")) return false;
   }
   // ブラックアウト中は新規入力を止める（解放系だけ通す）。
-  if (!shouldSendInputWhileBlocked(blackoutActive, message)) return;
+  if (!shouldSendInputWhileBlocked(blackoutActive, message)) return false;
   // 閲覧専用全画面（許可なし・モバイル）では新規入力を送らず解放系だけ通す。
   // PC＋許可の全画面操作モードでは通常通り送る。
-  if (!shouldSendInputWhileBlocked(fullscreenBlocksInput(), message)) return;
+  if (!shouldSendInputWhileBlocked(fullscreenBlocksInput(), message)) return false;
+  return true;
+}
+
+function dispatchInput(message, channel = "reliable") {
+  // キュー滞留中に許可・ブラックアウト・全画面状態が変わっていたら、
+  // 送信直前の判定で落とす。
+  if (!inputGateAllows(message)) return;
   if (message.t === "down" || message.t === "up") flushPendingMove();
   if (message.t === "down") heldButtons++;
   else if (message.t === "up") heldButtons = Math.max(0, heldButtons - 1);
   sendOnChannel(channel, message);
+}
+
+function sendInput(message, channel = "reliable") {
+  if (!inputGateAllows(message)) return;
+  // ペースト滞留中は解放系（keyup等）も直列化する。先行させると
+  // downよりupが先に届き、押下が残留するため。releaseAllInputsは
+  // キューを空にしてから送るので、緊急解放は遅れない。
+  if (message.t !== "move" && (inputSendQueue.length || inputSendTimer)) {
+    inputSendQueue.push(message);
+    pumpInputQueue();
+    return;
+  }
+  dispatchInput(message, channel);
 }
 
 // wheel は合体して約60回/秒に抑える。細かい delta の取りこぼしと
@@ -219,6 +315,9 @@ const wheelCoalescer = createWheelCoalescer(
 );
 function queueWheel(dx, dy, point) {
   if (!controlGranted || !point || fullscreenBlocksInput()) return;
+  // ブラックアウト中は入口で捨てる。合体キューに蓄積すると、終了直後に
+  // まとめてスクロールが飛ぶ。
+  if (blackoutActive) return;
   wheelCoalescer.push(dx, dy, point);
 }
 function queueWheelEvent(event, point) {
@@ -239,9 +338,13 @@ function releaseAllInputs() {
   wheelCoalescer.clear();
   pendingMovePoint = null;
   if (moveFrameTimer) { cancelAnimationFrame(moveFrameTimer); moveFrameTimer = 0; }
-  textSendQueue.length = 0;
-  window.clearTimeout(textSendTimer);
-  textSendTimer = 0;
+  inputSendQueue.length = 0;
+  queuedTextUnits = 0;
+  window.clearTimeout(inputSendTimer);
+  inputSendTimer = 0;
+  // 画面側の押下中ボタン・タッチも消す（解放送信は下で全ボタン分行う）。
+  clearScreenPointerState();
+  heldButtons = 0;
   if (!controlGranted) {
     latchedSpecialKeys.clear();
     pressedPhysicalKeys.clear();
@@ -459,6 +562,12 @@ function receiveControlMessage(raw) {
     $("blackout").classList.toggle("hidden", !message.on);
     // 全画面でも映像自体を隠す（文言は出さない）。オーバーレイと二重化。
     viewerPanel.classList.toggle("blackout-active", blackoutActive);
+    if (blackoutActive && video.webkitDisplayingFullscreen) {
+      // iOSのvideoネイティブ全画面にはDOMオーバーレイが乗らず、黒トラック
+      // への差し替えが届くまで旧映像が見え続ける。先にオーバーレイを
+      // 出した上でネイティブ全画面を抜け、黒画面側へ戻す。
+      try { (video.webkitExitFullscreen || video.webkitExitFullScreen)?.call(video); } catch {}
+    }
   } else if (message.t === "ping") {
     sendOnChannel("ctrl", { t: "pong", ts: message.ts });
   }
@@ -524,6 +633,9 @@ function flushPendingMove() {
 }
 function sendMove(point) {
   if (!point) return;
+  // ブラックアウト中は入口で捨て、推定カーソル位置も進めない。進めると
+  // 終了後の相対移動・解放座標が、見えていない間の動き分ずれる。
+  if (blackoutActive) return;
   cursorPoint = { x: point.x, y: point.y };
   pendingMovePoint = { x: point.x, y: point.y };
   if (!moveFrameTimer) moveFrameTimer = requestAnimationFrame(flushPendingMove);
@@ -554,6 +666,13 @@ function releasePointer(pointer) {
   } else if (!pointer.moved && pointer.point) {
     sendClick(0, pointer.point);
   }
+}
+
+// 右クリック・中クリックを共有側へ送っている間だけ、ローカルの
+// コンテキストメニュー／auxclickを抑止する。未許可・mouse scopeなし・
+// 閲覧専用全画面では素通しし、ブラウザ本来のメニューを奪わない。
+function shouldSuppressContextMenu() {
+  return controlGranted && controlScopes.has("mouse") && !fullscreenBlocksInput();
 }
 
 function installPointerControls() {
@@ -686,8 +805,8 @@ function installPointerControls() {
   };
   pad.addEventListener("pointerup", finish);
   pad.addEventListener("pointercancel", finish);
-  pad.addEventListener("contextmenu", (event) => event.preventDefault());
-  pad.addEventListener("auxclick", (event) => event.preventDefault());
+  pad.addEventListener("contextmenu", (event) => { if (shouldSuppressContextMenu()) event.preventDefault(); });
+  pad.addEventListener("auxclick", (event) => { if (shouldSuppressContextMenu()) event.preventDefault(); });
   pad.addEventListener("wheel", (event) => {
     if (fullscreenActive || !controlGranted || !controlScopes.has("mouse")) return;
     const point = touchpadPoint(event);
@@ -798,6 +917,16 @@ function installScreenControls() {
   let lastCenter = null;
   const mouseButtons = new Set();
   let twoFingerTap = null;
+  // releaseAllInputsから押下状態を消せるよう公開する。解放送信自体は
+  // releaseAllInputsが全ボタン分行うので、ここでは状態だけ捨てる。
+  clearScreenPointerState = () => {
+    mouseButtons.clear();
+    for (const touch of touches.values()) window.clearTimeout(touch.timer);
+    touches.clear();
+    twoFingerTap = null;
+    startDistance = 0;
+    lastCenter = null;
+  };
 
   const distance = () => {
     const items = [...touches.values()];
@@ -852,7 +981,9 @@ function installScreenControls() {
     }
     if (!controlGranted || !controlScopes.has("mouse")) return;
     // 戻る/進むボタン等（button 3以上）は左クリックに化けさせない。
-    if (event.button > 2) return;
+    // 操作中はブラウザの戻る/進む遷移も起こさないよう抑止する
+    // （パッド側はpointerdown冒頭のpreventDefaultで抑止済み）。
+    if (event.button > 2) { event.preventDefault(); return; }
     const point = pointerPoint(event);
     if (!point) return;
     event.preventDefault();
@@ -968,8 +1099,8 @@ function installScreenControls() {
     event.preventDefault();
     queueWheelEvent(event, point);
   }, { passive: false });
-  viewport.addEventListener("contextmenu", (event) => event.preventDefault());
-  viewport.addEventListener("auxclick", (event) => event.preventDefault());
+  viewport.addEventListener("contextmenu", (event) => { if (shouldSuppressContextMenu()) event.preventDefault(); });
+  viewport.addEventListener("auxclick", (event) => { if (shouldSuppressContextMenu()) event.preventDefault(); });
 }
 
 function setupViewerControls() {
@@ -1365,7 +1496,7 @@ $("room-input").addEventListener("blur", checkRoom);
 $("join-card").addEventListener("submit", (event) => { event.preventDefault(); join(); });
 for (const id of ["room-input", "pin-input"]) {
   $(id).addEventListener("keydown", (event) => {
-    if (event.key === "Enter") { event.preventDefault(); join(); }
+    if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); join(); }
   });
 }
 $("leave-btn").addEventListener("click", () => { if (!fullscreenActive) leave(); });
@@ -1439,14 +1570,7 @@ video.addEventListener("playing", () => $("play-overlay").classList.add("hidden"
 
 // 終了案内の文言を端末に合わせる。PCはF11が出口（操作許可中は全画面でも
 // 操作でき、Esc・Windowsキー等は共有側へ送られる）。モバイルは閲覧専用。
-if (/iPhone|iPad|iPod/.test(navigator.userAgent)
-  || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)) {
-  $("fs-hint").textContent = "全画面中は閲覧専用です（操作は全画面を出てから）。終了はシステムジェスチャ、または標準コントロールで行ってください。";
-} else if (!hasFinePointer()) {
-  $("fs-hint").textContent = "全画面中は閲覧専用です（操作は全画面を出てから）。終了はEscキー、またはOS／ブラウザーのシステムジェスチャで行ってください。";
-} else if (!navigator.keyboard?.lock) {
-  $("fs-hint").textContent = "PCで操作許可中は全画面でも操作できます。ただしこのブラウザはKeyboard Lock非対応のため、Esc・Windowsキーは共有側へ送られずローカルで効きます。全画面の終了はF11キーです。操作許可がない場合の全画面は閲覧専用です。";
-}
+setDefaultFsHint();
 $("keyboard-input").addEventListener("focus", () => { keyboardInputFocused = true; });
 $("keyboard-input").addEventListener("blur", (event) => {
   // 全画面ボタンへフォーカスが移っただけなら、終了時の復帰対象として残す。
@@ -1499,6 +1623,14 @@ $("fs-btn").addEventListener("click", async () => {
         showBanner("再生がブロックされています。画面をタップして再生してから全画面にしてください。");
         return;
       }
+    }
+    if (blackoutActive && !viewerPanel.requestFullscreen
+      && (video.webkitEnterFullscreen || video.webkitEnterFullScreen)) {
+      // ブラックアウト中はiOSネイティブ全画面へ入れない。DOMオーバーレイが
+      // 乗らず、切り替え中の映像が見えてしまうため。要素全画面が使える
+      // 環境ではオーバーレイごと全画面になるので許可する。
+      showBanner("配信を切り替え中です。切り替えが終わってから全画面にしてください。");
+      return;
     }
     // 入る前に押下中を解放する。PC＋許可なら全画面操作モードになり、
     // 実全画面確定後にKeyboard LockでEsc・Windowsキー等を奪う（F11は出口）。

@@ -722,7 +722,9 @@ function connectEvents() {
   const { room, token } = session;
   const events = new EventSource(`/api/events?room=${encodeURIComponent(room)}&id=host&token=${encodeURIComponent(token)}`);
   session.events = events;
+  let eventsErrorTimer = 0;
   events.onopen = () => {
+    window.clearTimeout(eventsErrorTimer);
     if (session?.events === events && banner.dataset.kind === "reconnect") clearBanner();
   };
   events.onmessage = async (event) => {
@@ -744,10 +746,15 @@ function connectEvents() {
     }
   };
   events.onerror = () => {
-    if (session?.events === events) {
-      showBanner("接続サーバーとの通信を復旧しています…", "ok");
-      banner.dataset.kind = "reconnect";
-    }
+    // SSE定期ローテーション（5分）の自動再接続で一瞬切れるだけの
+    // 場合はバナーを出さない。再接続が遅れた場合だけ案内する。
+    window.clearTimeout(eventsErrorTimer);
+    eventsErrorTimer = window.setTimeout(() => {
+      if (session?.events === events) {
+        showBanner("接続サーバーとの通信を復旧しています…", "ok");
+        banner.dataset.kind = "reconnect";
+      }
+    }, 2500);
   };
 }
 

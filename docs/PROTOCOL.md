@@ -20,8 +20,11 @@ ctrl: viewer -> host
   {t:"ping"|"pong", ts}
 
 ctrl: host -> viewer
-  {t:"control-grant"} | {t:"control-deny", reason} | {t:"control-revoke"}
-  {t:"agent-status", state:"none"|"connected"|"error", detail?}
+  {t:"control-grant", scopes:["mouse"|"keyboard"|"system", ...]}
+  {t:"control-deny", reason} | {t:"control-revoke", reason?}
+  {t:"agent-status", state:"none"|"connected"|"error",
+   agentState:"ready"|"tray-off"|"unpaired"|"none",
+   reason:"ready"|"control-off"|"agent-off"|"agent-unpaired"|"agent-none", detail}
 
 input-reliable:
   {t:"down"|"up", btn:0|1|2, x, y}
@@ -36,7 +39,7 @@ input-fast:
 
 `keysync` は閲覧者の押下中キー集合を正としてエージェント側の保持状態と照合する同期メッセージです（keyup取りこぼし時の解放用）。空配列の `keysync` は解放系として、grant失効・取消後も通します。追加分は他閲覧者の保持キーとの和集合でシステムショートカット判定を再評価し、成立する場合は追加だけ見送ります。
 
-拒否理由は `disabled`、`no-pin`、`not-monitor`、`user-denied`、`limit` です。PINの有無、マスタースイッチ、共有対象の画面種別は共有側で判定し、閲覧側の申告を認可根拠にしません。入力は操作許可中かつエージェント接続中にだけ転送します。
+拒否理由は `disabled`、`no-pin`、`not-monitor`、`user-denied`、`limit`、`agent-outdated` です。`control-grant` の `scopes` は許可範囲で、`system` は `keyboard` を内包します。`scopes` 未指定は旧ホスト互換として mouse+keyboard とみなし、空配列・未知scopeのみは拒否扱いにします。`control-revoke` の `reason:"expired"` は30分期限切れを示します。PINの有無、マスタースイッチ、共有対象の画面種別は共有側で判定し、閲覧側の申告を認可根拠にしません。入力は操作許可中かつエージェント接続中にだけ転送します。
 
 ## ページとローカルエージェント
 

@@ -61,6 +61,47 @@ export function isAllowedHostHeader(hostHeader) {
   if (port !== null && (!/^\d{1,5}$/.test(port) || Number(port) > 65535)) return false;
   return true;
 }
+// クロスサイトGET判定。Origin不一致、またはSec-Fetch-Site: cross-site
+// のリクエストは、失敗予算を消費させず403で弾く（攻撃者サイトが被害者
+// ブラウザに /api/room を読み込ませて正規joinを429にする回帰対策）。
+// Origin/Sec-Fetch-Siteの無い非ブラウザクライアントは従来どおり通す。
+export function isCrossSiteRequest(headers, host) {
+  const site = String(headers?.["sec-fetch-site"] || "").toLowerCase();
+  if (site === "cross-site") return true;
+  const origin = headers?.origin;
+  if (origin) {
+    try { return new URL(origin).host !== host; } catch { return true; }
+  }
+  return false;
+}
+// IPv6は/64で集約しアドレス回転による制限回避を防ぐ（Worker版と同方針）。
+// IPv4-mappedは素のIPv4へ寄せる。
+export function normalizeIpKey(ip) {
+  const text0 = String(ip || "").toLowerCase().split("%")[0];
+  if (!text0.includes(":")) return text0;
+  let text = text0;
+  if (text.includes(".")) {
+    const cut = text.lastIndexOf(":");
+    const octets = text.slice(cut + 1).split(".").map(Number);
+    if (cut < 0 || octets.length !== 4
+      || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return text0;
+    text = `${text.slice(0, cut)}:${((octets[0] << 8) | octets[1]).toString(16)}:${((octets[2] << 8) | octets[3]).toString(16)}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return text0;
+  const parse = (part) => (part === "" ? [] : part.split(":"));
+  const head = parse(halves[0]);
+  const tail = halves.length === 2 ? parse(halves[1]) : [];
+  if (halves.length === 1 && head.length !== 8) return text0;
+  if (head.length + tail.length > 8) return text0;
+  const groups = [...head, ...Array(8 - head.length - tail.length).fill("0"), ...tail]
+    .map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
+  if (groups.some((g) => Number.isNaN(g))) return text0;
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+    return `${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`;
+  }
+  return `${groups.slice(0, 4).map((g) => g.toString(16).padStart(4, "0")).join(":")}::/64`;
+}
 const code = () => String(crypto.randomInt(0, 1000000)).padStart(6, "0");
 const eq = (a, b) => {
   const x = crypto.createHash("sha256").update(String(a)).digest();
@@ -192,6 +233,25 @@ async function pinHash(pin, salt) {
     });
   } finally { pinWorkActive--; }
 }
+// join処理中の仮予約。判定と記録の間にawait（本文読み・PBKDF2）が
+// あるため、並行リクエストが全て判定を通過して上限を超えられないよう、
+// 入口で同期的に数える（成功する並行joinでも6本目は429になる
+// トレードオフはWorker版と共通。失敗予算の走査対策を優先する）。
+const pendingJoins = new Map();
+function reserveJoinFail(ip) {
+  const f = fails.get(ip);
+  const failed = f && f.until > Date.now() ? f.n : 0;
+  const pending = pendingJoins.get(ip) || 0;
+  if (failed + pending >= 5) return null;
+  pendingJoins.set(ip, pending + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const n = (pendingJoins.get(ip) || 1) - 1;
+    if (n <= 0) pendingJoins.delete(ip); else pendingJoins.set(ip, n);
+  };
+}
 function limited(ip) {
   const f = fails.get(ip);
   return f && f.until > Date.now() && f.n >= 5;
@@ -231,7 +291,8 @@ function lanIps() {
 export async function handleSignal(req, res) {
   const url = new URL(req.url, "http://x");
   const p = url.pathname;
-  const ip = req.socket.remoteAddress || "";
+  const rawIp = req.socket.remoteAddress || "";
+  const ip = normalizeIpKey(rawIp);
   // DNSリバインディング対策（/api/info含む全API）。serve.mjs側でも
   // 静的配信含め同じ検証を行うが、ここでも単体で守る。
   if (!isAllowedHostHeader(req.headers.host)) {
@@ -249,11 +310,15 @@ export async function handleSignal(req, res) {
     }
   }
   if (p === "/api/info") {
-    const loopback = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(ip);
+    const loopback = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(rawIp);
     return json(res, 200, { ips: loopback ? lanIps() : [] }), true;
   }
 
   if (p === "/api/room" && req.method === "GET") {
+    // クロスサイトGETは失敗予算・回数制限のどちらも消費させない。
+    if (isCrossSiteRequest(req.headers, req.headers.host)) {
+      return json(res, 403, { error: "cross-site rejected" }), true;
+    }
     if (!allowAttempt("room", ip, 60)) return json(res, 429, { error: "試行回数が多すぎます" }), true;
     // 存在確認も部屋走査に使えるため、join失敗と同じ制限（5回/分）を
     // 適用する。判定から記録までawaitが無く、並行リクエストでも割れない。
@@ -302,7 +367,14 @@ export async function handleSignal(req, res) {
   }
 
   if (p === "/api/join" && req.method === "POST") {
-    if (!allowAttempt("join", ip, 30) || limited(ip)) return json(res, 429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" }), true;
+    if (!allowAttempt("join", ip, 30)) return json(res, 429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" }), true;
+    // await前に同期仮予約する。解放は全経路でfinally相当に行うため、
+    // 本体をinner関数へ寄せず、return箇所すべてでreleaseを呼ぶ代わりに
+    // 応答終了（finish/close）で解放する。
+    const releaseJoin = reserveJoinFail(ip);
+    if (!releaseJoin) return json(res, 429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" }), true;
+    res.once("finish", releaseJoin);
+    res.once("close", releaseJoin);
     const b = await readBody(req);
     const roomCode = typeof b.room === "string" ? b.room : "";
     if (!/^\d{6}$/.test(roomCode)) { fail(ip); return json(res, 404, { error: "部屋が見つかりません" }), true; }
@@ -314,7 +386,11 @@ export async function handleSignal(req, res) {
     }
     const pin = typeof b.pin === "string" ? b.pin : "";
     const pinDigest = room.pinHash ? await pinHash(pin, room.pinSalt) : "";
-    if (room.pinHash && pinDigest === null) return json(res, 503, { error: "混雑しています。しばらくしてからやり直してください" }), true;
+    if (room.pinHash && pinDigest === null) {
+      // 部屋の存在が確定した後の混雑503は存在オラクルになるため失敗に数える。
+      fail(ip);
+      return json(res, 503, { error: "混雑しています。しばらくしてからやり直してください" }), true;
+    }
     if (room.pinHash && !eq(room.pinHash, pinDigest)) {
       fail(ip);
       if (room.pinFailTotal.until <= Date.now()) room.pinFailTotal = { n: 1, until: Date.now() + 600000 };
@@ -359,8 +435,14 @@ export async function handleSignal(req, res) {
     if (id === "host") clearTimeout(room.timer);
     for (const m of peer.queue.splice(0)) push(peer, m);
     let stallCount = 0;
+    const connectedAt = Date.now();
     peer.ka = setInterval(() => {
       if (peer.res !== res) return;
+      // 定期ローテーション（5分）で占有に上限を付ける。読み手が止まって
+      // カーネルバッファがheartbeatを吸収し続ける接続でも、視聴枠の
+      // 占有は最大約5分＋切断猶予で終わる。正常なクライアントは
+      // EventSourceの自動再接続で即座に戻る（猶予内に再接続すれば枠維持）。
+      if (Date.now() - connectedAt >= 5 * 60 * 1000) { res.end(); return; }
       // 未flushの書き込みが60秒以上残る接続は読み手停止とみなし切断する
       // （close処理で枠解放）。heartbeat自体も追跡対象なので、信号が
       // 無い接続でも滞留を検出できる。

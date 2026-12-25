@@ -48,6 +48,29 @@ export function validateRate(state, kind, now = Date.now()) {
   return true;
 }
 
+// 制御ファイル用: 読み取り/パース失敗・非オブジェクトはnull（センチネル）。
+// {}と区別しないと、一時的な読み取り失敗を「OFF観測」と誤認して同意
+// ラッチを解除し、古いenable:trueで同意が復活する。
+export function parseControlConfig(raw) {
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+// トレイの「許可」クリックごとに変わるnonce。ラッチ時点で観測していた
+// nonceと違うenable:trueは、OFF観測を経ていない新しい明示操作として
+// ラッチを解除してよい（古いenable:trueの残存では解除しない）。
+export function consentNonceIsFresh(config, latchedNonce) {
+  return Boolean(config && config.enable === true
+    && typeof config.nonce === "number" && Number.isFinite(config.nonce)
+    && config.nonce !== latchedNonce);
+}
+
 export function parseJsonConfig(raw, fallback) {
   if (typeof raw !== "string") return fallback;
   try {
@@ -62,7 +85,7 @@ export function parseJsonConfig(raw, fallback) {
 // enable!=true を観測する（false→true の遷移を新たに見る）まで再有効化
 // しない。そうしないと書き込み失敗のたびに同意が復活してしまう。
 export function resolveControlConsent(current, config, now, timeoutMs, latched = false) {
-  if (config.enable !== true) return { enabled: false, expiresAt: 0, expired: false };
+  if (!config || typeof config !== "object" || config.enable !== true) return { enabled: false, expiresAt: 0, expired: false };
   if (latched) return { enabled: false, expiresAt: 0, expired: false };
   if (current.enabled) {
     if (current.expiresAt > now) return { ...current, expired: false };

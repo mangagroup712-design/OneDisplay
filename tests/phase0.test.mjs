@@ -53,6 +53,7 @@ test("Node static server serves only the public allowlist", async (t) => {
     ["/css/main.css", 200],
     ["/manifest.json", 200],
     ["/favicon.ico", 200],
+    ["/icon.svg", 200],
     ["/404.png", 200],
     ["/sw.js", 200],
     ["/signal.mjs", 404],

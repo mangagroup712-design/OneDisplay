@@ -22,6 +22,7 @@ let blackoutActive = false;
 // ある場合だけ全画面中も操作できる。許可なし・モバイルは閲覧専用。
 let fullscreenActive = false;
 let keyboardLockHeld = false;
+let keyboardLockGeneration = 0;
 function hasFinePointer() {
   return window.matchMedia?.("(hover: hover) and (pointer: fine)").matches ?? false;
 }
@@ -76,6 +77,7 @@ function syncKeyboardLock() {
   }
   if (want && !keyboardLockHeld) {
     keyboardLockHeld = true;
+    const generation = ++keyboardLockGeneration;
     let lockPromise;
     try {
       lockPromise = keyboard.lock(KEYBOARD_LOCK_KEYS);
@@ -86,6 +88,7 @@ function syncKeyboardLock() {
       return;
     }
     Promise.resolve(lockPromise).then(() => {
+      if (generation !== keyboardLockGeneration) return; // 古い取得結果は捨てる
       // 取得できたので、過去の失敗案内が残っていれば既定へ戻す。
       setDefaultFsHint();
       // 取得完了時点で条件が崩れていたら即解除する。
@@ -95,10 +98,12 @@ function syncKeyboardLock() {
         try { keyboard.unlock(); } catch {}
       }
     }).catch(() => {
+      if (generation !== keyboardLockGeneration) return;
       keyboardLockHeld = false;
       showKeyboardLockFailureHint();
     });
   } else if (!want && keyboardLockHeld) {
+    keyboardLockGeneration++;
     keyboardLockHeld = false;
     try { keyboard.unlock(); } catch {}
   }
@@ -256,17 +261,25 @@ function sendTextChunked(text) {
   if (chunk) inputSendQueue.push({ t: "text", s: chunk });
   queuedTextUnits += acceptedUnits;
   if (droppedChars > 0) {
-    showBanner(`貼り付けが長すぎるため、送信待ち上限（${MAX_QUEUED_TEXT_UNITS.toLocaleString()}文字）を超えた${droppedChars.toLocaleString()}文字は送信しませんでした。残りは分けて貼り付けてください。`);
+    showBanner(`貼り付けが長すぎるため、送信待ち上限を超えた${droppedChars.toLocaleString()}文字は送信しませんでした。残りは分けて貼り付けてください。`);
   }
   pumpInputQueue();
 }
 
 function sendOnChannel(name, message) {
   const channel = connection?.channels.get(name);
-  if (channel?.readyState === "open") channel.send(JSON.stringify(message));
+  if (channel?.readyState === "open") {
+    channel.send(JSON.stringify(message));
+    return true;
+  }
+  return false;
 }
 
 let heldButtons = 0;
+// 送信済みの押下集合。ペースト滞留中でも、対応するdownが送信済みの
+// 解放系はキューを追い越して即送る（最大約4秒の押下残留防止）。
+const sentDownKeys = new Set();
+const sentDownButtons = new Set();
 
 function inputGateAllows(message) {
   if (!controlGranted) return false;
@@ -291,15 +304,65 @@ function dispatchInput(message, channel = "reliable") {
   if (message.t === "down" || message.t === "up") flushPendingMove();
   if (message.t === "down") heldButtons++;
   else if (message.t === "up") heldButtons = Math.max(0, heldButtons - 1);
-  sendOnChannel(channel, message);
+  const sent = sendOnChannel(channel, message);
+  if (sent) {
+    if (message.t === "key") {
+      if (message.down) sentDownKeys.add(message.code); else sentDownKeys.delete(message.code);
+    } else if (message.t === "down") sentDownButtons.add(message.btn);
+    else if (message.t === "up") sentDownButtons.delete(message.btn);
+    else if (message.t === "keysync") {
+      sentDownKeys.clear();
+      for (const code of message.codes) sentDownKeys.add(code);
+    }
+  }
 }
 
 function sendInput(message, channel = "reliable") {
   if (!inputGateAllows(message)) return;
-  // ペースト滞留中は解放系（keyup等）も直列化する。先行させると
-  // downよりupが先に届き、押下が残留するため。releaseAllInputsは
-  // キューを空にしてから送るので、緊急解放は遅れない。
   if (message.t !== "move" && (inputSendQueue.length || inputSendTimer)) {
+    // 解放系の追い越し: downが送信済みなら即送る。downがまだキュー内
+    // なら相殺して取り除き、解放自体は送らない（順序逆転で残留させない）。
+    const isKeyRelease = message.t === "key" && !message.down;
+    const isButtonRelease = message.t === "up";
+    const isKeysyncClear = message.t === "keysync" && message.codes.length === 0;
+    if (isKeyRelease || isButtonRelease || isKeysyncClear) {
+      let cancelledQueuedDown = false;
+      for (let i = inputSendQueue.length - 1; i >= 0; i--) {
+        const queued = inputSendQueue[i];
+        if (isKeysyncClear && ((queued.t === "key" && queued.down) || queued.t === "keysync")) {
+          inputSendQueue.splice(i, 1);
+          cancelledQueuedDown = true;
+        } else if (isKeyRelease && queued.t === "key" && queued.down && queued.code === message.code) {
+          inputSendQueue.splice(i, 1);
+          cancelledQueuedDown = true;
+        } else if (isKeyRelease && queued.t === "keysync" && queued.codes.includes(message.code)) {
+          queued.codes = queued.codes.filter((code) => code !== message.code);
+        } else if (isButtonRelease && queued.t === "down" && queued.btn === message.btn) {
+          inputSendQueue.splice(i, 1);
+          cancelledQueuedDown = true;
+        }
+      }
+      const alreadySent = isKeysyncClear
+        ? sentDownKeys.size > 0
+        : isKeyRelease ? sentDownKeys.has(message.code) : sentDownButtons.has(message.btn);
+      if (alreadySent) {
+        dispatchInput(message, channel);
+        return;
+      }
+      if (cancelledQueuedDown) return; // 相殺済み。送るものはない
+      // 送信済みでもキュー内でもない解放は通常どおり直列化する。
+    }
+    // wheelはキュー内で最新位置へ合体し、滞留で解放を延ばさない。
+    if (message.t === "wheel") {
+      const queuedWheel = inputSendQueue.find((queued) => queued.t === "wheel");
+      if (queuedWheel) {
+        queuedWheel.dx += message.dx;
+        queuedWheel.dy += message.dy;
+        queuedWheel.x = message.x;
+        queuedWheel.y = message.y;
+        return;
+      }
+    }
     inputSendQueue.push(message);
     pumpInputQueue();
     return;
@@ -338,13 +401,20 @@ function releaseAllInputs() {
   wheelCoalescer.clear();
   pendingMovePoint = null;
   if (moveFrameTimer) { cancelAnimationFrame(moveFrameTimer); moveFrameTimer = 0; }
+  const discardedTextUnits = queuedTextUnits;
   inputSendQueue.length = 0;
   queuedTextUnits = 0;
+  if (discardedTextUnits > 0) {
+    // 破棄を無言にしない。部分入力だけ残ったことを明示する。
+    showBanner(`送信待ちの貼り付け約${discardedTextUnits.toLocaleString()}文字分を破棄しました。必要な場合は分けて貼り付け直してください。`);
+  }
   window.clearTimeout(inputSendTimer);
   inputSendTimer = 0;
   // 画面側の押下中ボタン・タッチも消す（解放送信は下で全ボタン分行う）。
   clearScreenPointerState();
   heldButtons = 0;
+  sentDownKeys.clear();
+  sentDownButtons.clear();
   if (!controlGranted) {
     latchedSpecialKeys.clear();
     pressedPhysicalKeys.clear();
@@ -654,7 +724,9 @@ function sendRelativeMove(dxPx, dyPx, referenceWidthPx) {
 // such a short press entirely. Hold the button briefly like a real finger.
 function sendClick(button, point) {
   sendInput({ t: "down", btn: button, ...point });
-  window.setTimeout(() => sendInput({ t: "up", btn: button, ...point }), 60);
+  // 世代管理タイマー: releaseAllInputs後の古いupが新しい押下を
+  // 早期解放しないようにする。
+  setInputTimer(() => sendInput({ t: "up", btn: button, ...point }), 60);
 }
 
 function releasePointer(pointer) {
@@ -672,7 +744,7 @@ function releasePointer(pointer) {
 // コンテキストメニュー／auxclickを抑止する。未許可・mouse scopeなし・
 // 閲覧専用全画面では素通しし、ブラウザ本来のメニューを奪わない。
 function shouldSuppressContextMenu() {
-  return controlGranted && controlScopes.has("mouse") && !fullscreenBlocksInput();
+  return controlGranted && controlScopes.has("mouse") && !fullscreenBlocksInput() && !blackoutActive;
 }
 
 function installPointerControls() {
@@ -1369,7 +1441,11 @@ async function joinInner() {
     );
     currentConnection.events = events;
     const isCurrentEvents = () => connection === currentConnection && currentConnection.events === events;
-    events.onopen = () => { if (isCurrentEvents()) clearBanner(); };
+    let eventsErrorTimer = 0;
+    events.onopen = () => {
+      window.clearTimeout(eventsErrorTimer);
+      if (isCurrentEvents()) clearBanner();
+    };
     events.onmessage = (event) => {
       // 旧EventSourceのended/signalで新接続を落とさない。
       if (!isCurrentEvents()) return;
@@ -1387,7 +1463,12 @@ async function joinInner() {
       }
     };
     events.onerror = () => {
-      if (isCurrentEvents()) showBanner("接続サーバーとの通信を復旧しています…", "ok");
+      // SSE定期ローテーション（5分）の自動再接続で一瞬切れるだけの
+      // 場合はバナーを出さない。再接続が遅れた場合だけ案内する。
+      window.clearTimeout(eventsErrorTimer);
+      eventsErrorTimer = window.setTimeout(() => {
+        if (isCurrentEvents()) showBanner("接続サーバーとの通信を復旧しています…", "ok");
+      }, 2500);
     };
 
     $("join-card").classList.add("hidden");
@@ -1675,6 +1756,12 @@ document.addEventListener("fullscreenerror", () => setFullscreenActive(false));
 video.addEventListener("webkitbeginfullscreen", () => {
   window.clearTimeout(iosFullscreenWatchTimer);
   iosFullscreenWatchTimer = 0;
+  if (blackoutActive) {
+    // 入場遷移中にブラックアウトが始まっていたら、旧映像を見せず
+    // 即座にネイティブ全画面を抜けて黒画面側へ戻す。
+    try { (video.webkitExitFullscreen || video.webkitExitFullScreen)?.call(video); } catch {}
+    return;
+  }
   setFullscreenActive(true);
 });
 video.addEventListener("webkitendfullscreen", () => {

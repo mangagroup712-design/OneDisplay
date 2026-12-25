@@ -366,7 +366,11 @@ export class Room {
     let pinSalt = "";
     let pinHash = "";
     if (pin) {
-      if (this.pinWorkInFlight >= maxPinWork) return busy();
+      if (this.pinWorkInFlight >= maxPinWork) {
+        // 部屋の存在が確定した後の混雑503は存在オラクルになるため、
+        // join-failへ確定させる印を付ける（routeApi側でヘッダーは剥がす）。
+        return json(503, { ok: false, error: "busy" }, { "x-count-fail": "1" });
+      }
       this.pinWorkInFlight++;
       try {
         pinSalt = randomHex(16);
@@ -537,7 +541,7 @@ export class Room {
           try { previous.controller.close(); } catch {}
         }
         const connection = {
-          id: connectionId, controller, heartbeat: null, finish: finishStream,
+          id: connectionId, controller, heartbeat: null, finish: finishStream, startedAt: Date.now(),
           stallCount: 0, pendingSince: null,
         };
         this.connections.set(key, connection);
@@ -553,6 +557,14 @@ export class Room {
               () => this.disconnect(key, connectionId, { mode: "error" }),
             ).catch(() => {});
           };
+          // 定期ローテーション（5分）で占有に上限を付ける。下流バッファが
+          // heartbeatを吸収し続ける読み手停止でも視聴枠占有は最大約5分
+          // ＋切断猶予で終わる。正常なクライアントはEventSourceの自動
+          // 再接続で猶予内に戻り枠を維持する。
+          if (Date.now() - connection.startedAt >= 5 * 60 * 1000) {
+            queueDisconnect();
+            return;
+          }
           const desiredSize = controller.desiredSize;
           if (desiredSize === null) {
             // ストリームが閉じているのに接続が残っている場合は後始末する。
@@ -1060,6 +1072,18 @@ async function checkRateLimit(env, request, bucket, count, { mode = "record", re
   });
 }
 
+// クロスサイトGET判定。Origin不一致、またはSec-Fetch-Site: cross-site
+// は失敗予算を消費させず403で弾く（攻撃者サイトが被害者ブラウザに
+// /api/room を読み込ませて正規joinを429にする回帰対策）。
+function isCrossSiteRequest(request, url) {
+  if ((request.headers.get("sec-fetch-site") || "").toLowerCase() === "cross-site") return true;
+  const origin = request.headers.get("origin");
+  if (origin) {
+    try { return new URL(origin).host !== url.host; } catch { return true; }
+  }
+  return false;
+}
+
 async function routeApi(request, url, env) {
   // 既知パス×メソッド以外はDOへ渡さず即404（直列キュー滞留対策）。
   const known = {
@@ -1079,6 +1103,9 @@ async function routeApi(request, url, env) {
         if (new URL(origin).host !== url.host) return json(403, { error: "origin rejected" });
       } catch { return json(403, { error: "origin rejected" }); }
     }
+  }
+  if (url.pathname === "/api/room" && isCrossSiteRequest(request, url)) {
+    return json(403, { error: "cross-site rejected" });
   }
   if (url.pathname === "/api/info") return json(200, { ips: [] });
   const rateRules = {
@@ -1103,13 +1130,19 @@ async function routeApi(request, url, env) {
     if (!failReservation) return;
     const reservationId = failReservation;
     failReservation = null;
-    try {
-      await checkRateLimit(env, request, "join-fail", 5, {
-        mode: commit ? "commit" : "release",
-        reservationId,
-      });
-    } catch (error) {
-      console.error("Could not settle a join-fail reservation:", error);
+    // settle失敗で仮予約が最大60秒残ると正規joinを締め出すため、
+    // 短い間隔でリトライする（応答がokでない場合も失敗として扱う）。
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const settled = await checkRateLimit(env, request, "join-fail", 5, {
+          mode: commit ? "commit" : "release",
+          reservationId,
+        });
+        if (settled.ok) return;
+      } catch (error) {
+        if (attempt === 2) console.error("Could not settle a join-fail reservation:", error);
+      }
+      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
     }
   };
   if (url.pathname === "/api/join" || url.pathname === "/api/room") {
@@ -1170,7 +1203,16 @@ async function routeApi(request, url, env) {
     const response = await stub.fetch(target.toString(), options);
     if (url.pathname === "/api/join") {
       // 満員・状態変化（409）とロックアウト（429）も失敗として確定する。
-      await settleFailReservation([403, 404, 409, 429].includes(response.status));
+      // 存在確定後のPIN混雑503（x-count-fail）も同様。印は外へ出さない。
+      const countFail = response.headers.get("x-count-fail") === "1";
+      await settleFailReservation(
+        [403, 404, 409, 429].includes(response.status) || countFail,
+      );
+      if (countFail) {
+        const headers = new Headers(response.headers);
+        headers.delete("x-count-fail");
+        return new Response(response.body, { status: response.status, headers });
+      }
     } else if (url.pathname === "/api/room") {
       let exists = false;
       if (response.status === 200) {

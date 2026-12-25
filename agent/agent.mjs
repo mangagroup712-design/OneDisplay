@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { WebSocketServer, WebSocket } from "ws";
-import { inputAllowedByScopes, isSystemChord, isToggleKey, mapNormalizedPoint, originAllowed, parseGrantScopes, parseJsonConfig, resolveControlConsent, resolveGrantExpiry, scopeLossRelease, validateInputMessage, validateRate } from "./core.mjs";
+import { inputAllowedByScopes, isSystemChord, isToggleKey, mapNormalizedPoint, originAllowed, parseControlConfig, consentNonceIsFresh, parseGrantScopes, parseJsonConfig, resolveControlConsent, resolveGrantExpiry, scopeLossRelease, validateInputMessage, validateRate } from "./core.mjs";
 
 const version = "1.4.1";
 import { scanCodeForCode } from "./input-map.mjs";
@@ -21,12 +21,18 @@ const stateDir = process.platform === "win32" && process.env.LOCALAPPDATA
 fs.mkdirSync(stateDir, { recursive: true });
 const stateFile = path.join(stateDir, "onedisplay-agent-state.json");
 const controlFile = path.join(stateDir, "onedisplay-agent-control.json");
+// トレイ「終了」は別ファイルでも通知する。制御ファイルへのpanic等の
+// 上書きと競合しても exit が消えないようにするため。
+const exitFile = path.join(stateDir, "onedisplay-agent-exit.json");
 let controlEnabled = false;
 // panic/期限切れ後に enable:false をファイルへ書けなかった場合、古い
 // enable:true で同意が復活しないよう、ファイル側で enable!=true を
 // 観測するまで再有効化を止めるラッチ。起動直後は前回分の残存を疑い
 // ONで始め、初期化で明示許可（--allow-control）の場合だけ外す。
 let consentLatched = true;
+// ラッチ時点でファイルにあったnonce。これと違うnonceのenable:trueは
+// 新しい明示許可としてラッチを解除する。
+let consentLatchedNonce = null;
 // トレイ「終了」の exit:true を読み取ったら保持する。panic等の
 // 上書きで exit が消えても終了を取りこぼさない。
 let exitLatched = false;
@@ -79,6 +85,16 @@ try {
 function readJson(file, fallback) {
   try { return parseJsonConfig(fs.readFileSync(file, "utf8"), fallback); } catch { return fallback; }
 }
+// 制御ファイル専用。読み取り/パース失敗・非オブジェクトはnullを返し、
+// 「OFFを観測した」と誤認しない（一時失敗でラッチ解除→同意復活防止）。
+function readControl() {
+  try { return parseControlConfig(fs.readFileSync(controlFile, "utf8")); } catch { return null; }
+}
+function latchConsent() {
+  const config = readControl();
+  consentLatched = true;
+  consentLatchedNonce = typeof config?.nonce === "number" ? config.nonce : null;
+}
 
 function safeWrite(file, text) {
   try { fs.writeFileSync(file, text, "utf8"); return true; } catch (error) {
@@ -90,7 +106,7 @@ function safeWrite(file, text) {
 // 制御ファイルへの書き込み。トレイ「終了」の exit:true が既に書かれて
 // いたら上書きで消さず保持し、終了ラッチも立てる。
 function writeControlFile(config) {
-  if (controlInitialized && readJson(controlFile, {}).exit === true) {
+  if (controlInitialized && readControl()?.exit === true) {
     exitLatched = true;
     config = { ...config, exit: true };
   }
@@ -115,10 +131,31 @@ function writeState() {
 }
 
 function syncTrayControl() {
-  const config = readJson(controlFile, {});
+  const config = readControl();
+  if (config === null) {
+    // 一時的な読み取り失敗。ラッチも同意状態も変えない（OFF観測と
+    // 誤認してラッチを解除しない）。期限切れだけは時刻で判定する。
+    if (controlEnabled && controlExpiresAt <= Date.now()) {
+      latchConsent();
+      controlEnabled = false;
+      controlExpiresAt = 0;
+      releaseAll();
+      for (const client of wss?.clients || []) {
+        if (client.isPaired) send(client, { t: "consent-off" });
+      }
+      writeState();
+      sendStateToAll();
+    }
+    return;
+  }
   if (controlInitialized && config.exit === true) exitLatched = true;
   // ファイル側でOFFを観測したらラッチ解除（次のfalse→trueで再有効化可）。
+  // OFF観測を経なくても、nonceが変わったenable:trueは新しい明示許可
+  // として解除する（期限切れ直後の再ONが1回握り潰されない）。
   if (config.enable !== true) consentLatched = false;
+  else if (consentLatched && consentNonceIsFresh(config, consentLatchedNonce)) {
+    consentLatched = false;
+  }
   const wasEnabled = controlEnabled;
   const consent = resolveControlConsent(
     { enabled: controlEnabled, expiresAt: controlExpiresAt },
@@ -130,7 +167,7 @@ function syncTrayControl() {
   controlEnabled = consent.enabled;
   controlExpiresAt = consent.expiresAt;
   if (consent.expired) {
-    consentLatched = true;
+    latchConsent();
     writeControlFile({ enable: false });
   } else if (consentLatched && config.enable === true) {
     // 書けなかった古い enable:true が残っている。OFFへ書き戻して
@@ -245,7 +282,7 @@ function panic() {
   // 書き込みに失敗しても古い enable:true で同意が復活しないよう
   // 先にラッチを立て、書き込みは1回リトライする。失敗が続いても
   // syncTrayControl がOFFへの書き戻しを繰り返す。
-  consentLatched = true;
+  latchConsent();
   if (!writeControlFile({ enable: false })) writeControlFile({ enable: false });
   writeState();
   for (const client of wss?.clients || []) send(client, { t: "panic" });
@@ -564,8 +601,24 @@ function initializeControlAndTray() {
   // 前回プロセス分の enable/exit が残っていても引き継がないよう上書きする。
   // 書けないまま起動すると古い同意・終了指示と区別できないため、リトライ
   // しても失敗したら起動を中止する（fail-closed）。
-  if (!safeWrite(controlFile, JSON.stringify({ enable: startAllowed }))
-    && !safeWrite(controlFile, JSON.stringify({ enable: startAllowed }))) {
+  // 前回分のexit通知が残っていたら消す（今回の終了指示と区別する）。
+  try { fs.unlinkSync(exitFile); } catch {}
+  // 一時的なロック（AV走査等）で即中止しないよう、間隔を空けて
+  // リトライする。制御ファイルだけでなく状態ファイルも書けない場合は
+  // トレイ表示・同意状態が保証できないため中止する（fail-closed）。
+  const writeInitial = () => safeWrite(controlFile, JSON.stringify({ enable: startAllowed }))
+    && safeWrite(stateFile, JSON.stringify({
+      state: startAllowed ? "connected" : "control-disabled",
+      detail: startAllowed ? "操作を許可中" : "エージェント側の操作許可がOFFです",
+      controlEnabled: startAllowed,
+      expiresAt: 0,
+    }));
+  let initialOk = writeInitial();
+  for (let attempt = 0; !initialOk && attempt < 4; attempt++) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250 * (attempt + 1));
+    initialOk = writeInitial();
+  }
+  if (!initialOk) {
     console.error("制御ファイルへ書き込めないため起動を中止します。");
     process.exit(1);
   }
@@ -587,13 +640,13 @@ function initializeControlAndTray() {
   setInterval(sweepExpiredGrants, 1000);
   setInterval(() => {
     if (process.platform !== "win32") return;
-    const control = readJson(controlFile, {});
-    if (exitLatched || control.exit === true) {
+    const control = readControl();
+    if (exitLatched || control?.exit === true || fs.existsSync(exitFile)) {
       // トレイ「終了」: 解放してプロセス自体を終える（待受を残さない）。
       panic();
       process.exit(0);
     }
-    if (control.panic === true) panic();
+    if (control?.panic === true) panic();
   }, 100).unref();
 }
 

@@ -85,7 +85,7 @@ export function parseControlMessage(channel, raw) {
 }
 
 export function acceptMessageRate(state, channel, now = Date.now()) {
-  const limit = channel === "input-fast" ? 250 : channel === "ctrl" ? 60 : 200;
+  const limit = channel === "input-fast" ? 250 : channel === "ctrl" ? 60 : channel === "release" ? 1000 : 200;
   const recent = state[channel] ?? (state[channel] = []);
   while (recent.length && recent[0] <= now - 1000) recent.shift();
   if (recent.length >= limit) return false;
@@ -172,17 +172,32 @@ export function fullscreenInputBlocked({ fullscreen, granted, finePointer }) {
 // Ctrl系ブラウザショートカット等をページで受けて共有側へ送る。
 // F11は意図的に含めない（全画面解除の出口として保証する）。
 // Ctrl+Alt+Del等OSが予約する組み合わせはここに書いても奪えない。
+// ロック対象はF11を除く標準コード全て。リスト外の第二キーを含む
+// OSショートカット（Win+V、Win+X、Alt+Space等）がローカルに漏れるため。
+// 無効なコードが1つ混ざるとlock()全体がrejectされるので、
+// UIEventsのcode値として標準のものだけを列挙する。
 export const KEYBOARD_LOCK_KEYS = [
-  "Escape", "Tab", "ContextMenu",
+  "Escape", "Tab", "ContextMenu", "Space", "Enter", "Backspace",
   "MetaLeft", "MetaRight", "AltLeft", "AltRight",
   "ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight",
+  "CapsLock", "NumLock", "ScrollLock", "Pause", "PrintScreen",
   "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F12",
-  "KeyW", "KeyT", "KeyN", "KeyR", "KeyL", "KeyD", "KeyP", "KeyS",
-  "KeyF", "KeyH", "KeyJ", "KeyK", "KeyU", "KeyE", "KeyI", "KeyO",
+  "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH",
+  "KeyI", "KeyJ", "KeyK", "KeyL", "KeyM", "KeyN", "KeyO", "KeyP",
+  "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX",
+  "KeyY", "KeyZ",
   "Digit1", "Digit2", "Digit3", "Digit4", "Digit5",
   "Digit6", "Digit7", "Digit8", "Digit9", "Digit0",
+  "Minus", "Equal", "BracketLeft", "BracketRight", "Backslash",
+  "Semicolon", "Quote", "Backquote", "Comma", "Period", "Slash",
+  "IntlBackslash", "IntlRo", "IntlYen", "Convert", "NonConvert",
+  "KanaMode", "Lang1", "Lang2",
   "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown",
   "Home", "End", "PageUp", "PageDown", "Delete", "Insert",
+  "Numpad0", "Numpad1", "Numpad2", "Numpad3", "Numpad4",
+  "Numpad5", "Numpad6", "Numpad7", "Numpad8", "Numpad9",
+  "NumpadDecimal", "NumpadAdd", "NumpadSubtract", "NumpadMultiply",
+  "NumpadDivide", "NumpadEnter", "NumpadEqual", "NumpadComma",
 ];
 
 // 全画面の出口キー。共有側へは送らず、ローカルの全画面解除に使う。

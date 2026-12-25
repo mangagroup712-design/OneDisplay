@@ -597,6 +597,8 @@ function receiveControlMessage(id, channelName, raw) {
     const releaseOnly = message.t === "up" || (message.t === "key" && !message.down)
       || (message.t === "keysync" && message.codes.length === 0);
     if (!releaseOnly && !acceptMessageRate(state.limits, channelName)) return;
+    // 解放系も無制限にはしない（別枠で緩い上限。洪水転送の防止）。
+    if (releaseOnly && !acceptMessageRate(state.limits, "release")) return;
   }
   const peerState = session.viewerInfo.get(id);
   if (!peerState) return;
@@ -937,6 +939,14 @@ async function addViewer(id) {
     }
     if (peer.connectionState === "closed") removeViewer(id);
     if (peer.connectionState === "disconnected") {
+      // 切断中は押下残留を残さない。grantはICE再起動用に保持し、
+      // キー/ボタンだけエージェント側で解放する。
+      const info = session?.viewerInfo.get(id);
+      if (info) info.keys?.clear();
+      sendAgent({ t: "input", viewer: id, m: { t: "keysync", codes: [] } });
+      for (const btn of [0, 1, 2]) {
+        sendAgent({ t: "input", viewer: id, m: { t: "up", btn, x: 0.5, y: 0.5 } });
+      }
       window.clearTimeout(meta.disconnectTimer);
       meta.disconnectTimer = window.setTimeout(() => {
         if (isCurrent() && peer.connectionState === "disconnected") restartIce();
@@ -1305,11 +1315,26 @@ function stop() {
 
 $("start-form").addEventListener("submit", (event) => { event.preventDefault(); start(); });
 $("pin-input").addEventListener("keydown", (event) => {
-  if (event.key === "Enter") { event.preventDefault(); start(); }
+  if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); start(); }
 });
 $("agent-code-input").addEventListener("keydown", (event) => {
-  if (event.key === "Enter") { event.preventDefault(); $("agent-pair-submit").click(); }
+  if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); $("agent-pair-submit").click(); }
 });
+// 全入力Enter確定: scopeチェックボックスでは承認ボタンへフォーカスを移す
+// （誤承認防止のため即承認はしない）。select/checkboxでもEnterで開始。
+for (const id of ["scope-mouse", "scope-keyboard", "scope-system"]) {
+  $(id).addEventListener("keydown", (event) => {
+    if (event.key === "Enter") { event.preventDefault(); $("control-approve").focus(); }
+  });
+}
+$("control-switch").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") { event.preventDefault(); $("control-switch").click(); }
+});
+for (const id of ["quality", "audio-input"]) {
+  $(id)?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); start(); }
+  });
+}
 $("stop-btn").addEventListener("click", stop);
 $("switch-btn").addEventListener("click", switchStream);
 $("control-switch").addEventListener("change", () => {

@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/binary"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -171,16 +172,19 @@ type monitorInfoEx struct {
 	szDevice  [32]uint16
 }
 
-func platformListDisplays() []display {
-	var displays []display
-	callback := syscall.NewCallback(func(hMonitor, hdc, lprc, lParam uintptr) uintptr {
+// EnumDisplayMonitorsのコールバックは解放APIがなく上限もあるため、
+// 呼び出しごとに作らず1個を再利用する（結果はmutexで直列化）。
+var (
+	monitorMu       sync.Mutex
+	monitorDisplays *[]display
+	monitorCallback = syscall.NewCallback(func(hMonitor, hdc, lprc, lParam uintptr) uintptr {
 		info := monitorInfoEx{}
 		info.cbSize = uint32(unsafe.Sizeof(info))
 		ret, _, _ := procGetMonitorInfoW.Call(hMonitor, uintptr(unsafe.Pointer(&info)))
 		if ret != 0 {
 			name := syscall.UTF16ToString(info.szDevice[:])
 			lower := strings.ToLower(name)
-			displays = append(displays, display{
+			*monitorDisplays = append(*monitorDisplays, display{
 				ID:      name,
 				Name:    name,
 				X:       int(info.rcMonitor.Left),
@@ -194,7 +198,15 @@ func platformListDisplays() []display {
 		}
 		return 1
 	})
-	procEnumDisplayMonitors.Call(0, 0, callback, 0)
+)
+
+func platformListDisplays() []display {
+	monitorMu.Lock()
+	defer monitorMu.Unlock()
+	var displays []display
+	monitorDisplays = &displays
+	procEnumDisplayMonitors.Call(0, 0, monitorCallback, 0)
+	monitorDisplays = nil
 	if len(displays) == 0 {
 		return []display{platformPrimaryDisplay()}
 	}

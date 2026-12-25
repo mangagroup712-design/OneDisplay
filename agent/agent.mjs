@@ -69,13 +69,18 @@ function readJson(file, fallback) {
   try { return parseJsonConfig(fs.readFileSync(file, "utf8"), fallback); } catch { return fallback; }
 }
 
+function safeWrite(file, text) {
+  try { fs.writeFileSync(file, text, "utf8"); } catch (error) {
+    console.error("状態ファイルへ書き込めませんでした:", error.message);
+  }
+}
 function writeState() {
-  fs.writeFileSync(stateFile, JSON.stringify({
+  safeWrite(stateFile, JSON.stringify({
     state: controlEnabled ? "connected" : "control-disabled",
     detail: controlEnabled ? "操作を許可中" : "エージェント側の操作許可がOFFです",
     controlEnabled,
     expiresAt: controlExpiresAt,
-  }), "utf8");
+  }));
 }
 
 function syncTrayControl() {
@@ -89,7 +94,7 @@ function syncTrayControl() {
   );
   controlEnabled = consent.enabled;
   controlExpiresAt = consent.expiresAt;
-  if (consent.expired) fs.writeFileSync(controlFile, JSON.stringify({ enable: false }), "utf8");
+  if (consent.expired) safeWrite(controlFile, JSON.stringify({ enable: false }));
   if (wasEnabled && !controlEnabled) {
     releaseAll();
     // 同意OFF遷移を明示通知し、ページ側grantも全取消させる
@@ -112,6 +117,8 @@ function showPairDialog(code) {
   const child = spawn("powershell.exe", ["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-File", dialog], {
     windowsHide: true,
   });
+  child.on("error", (error) => console.error("ペアリングダイアログを起動できませんでした:", error.message));
+  child.stdin.on("error", () => {});
   child.stdin.end(code);
 }
 
@@ -192,7 +199,7 @@ function panic() {
   releaseAll();
   controlEnabled = false;
   controlExpiresAt = 0;
-  fs.writeFileSync(controlFile, JSON.stringify({ enable: false }), "utf8");
+  safeWrite(controlFile, JSON.stringify({ enable: false }));
   writeState();
   for (const client of wss?.clients || []) send(client, { t: "panic" });
 }
@@ -303,7 +310,9 @@ function startServer() {
         || !crypto.timingSafeEqual(Buffer.from(message.token), Buffer.from(pairedToken))
         || origin !== pairedOrigin) return;
       // 入力以外のメッセージにも頻度制限を付ける。
-      if (message.t !== "input" && !validateRate(rate, "input", Date.now())) return;
+      // panic/revokeは入力洪水の直後でも必ず通す。
+      if (message.t !== "input" && message.t !== "panic" && message.t !== "revoke"
+        && !validateRate(rate, "input", Date.now())) return;
       if (message.t === "grant") {
         // 同意OFF中は記録しない（ONで旧grantが復活しない）。結果は必ず応答する。
         // ttlMsはホスト承認からの残り時間。再送で30分へ延長しない。
@@ -508,23 +517,42 @@ function sendStateToAll() {
 function initializeControlAndTray() {
   const startAllowed = process.argv.includes("--allow-control")
     || process.env.ONEDISPLAY_ALLOW_CONTROL === "1";
-  fs.writeFileSync(controlFile, JSON.stringify({ enable: startAllowed }), "utf8");
+  safeWrite(controlFile, JSON.stringify({ enable: startAllowed }));
   if (startAllowed) console.log("起動時オプションによりリモート操作を許可状態で開始します。");
 
   syncTrayControl();
   if (process.platform === "win32") {
     const tray = path.join(path.dirname(fileURLToPath(import.meta.url)), "tray.ps1");
-    spawn("powershell.exe", ["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-File", tray], {
+    const trayChild = spawn("powershell.exe", ["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-File", tray], {
       windowsHide: true,
     });
+    trayChild.on("error", (error) => console.error("トレイを起動できませんでした:", error.message));
   }
   setInterval(syncTrayControl, 1000);
   setInterval(sweepExpiredGrants, 1000);
   setInterval(() => {
     if (process.platform !== "win32") return;
     const control = readJson(controlFile, {});
+    if (control.exit === true) {
+      // トレイ「終了」: 解放してプロセス自体を終える（待受を残さない）。
+      panic();
+      process.exit(0);
+    }
     if (control.panic === true) panic();
   }, 100).unref();
 }
+
+// 異常終了時に押下キー/ボタンを残さない。
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => {
+    try { releaseAll(); } catch {}
+    process.exit(0);
+  });
+}
+process.on("uncaughtException", (error) => {
+  console.error("予期しないエラー:", error);
+  try { releaseAll(); } catch {}
+  process.exit(1);
+});
 
 startServer();

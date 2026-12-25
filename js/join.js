@@ -52,11 +52,17 @@ function syncKeyboardLock() {
     try { lockPromise = keyboard.lock(KEYBOARD_LOCK_KEYS); } catch { keyboardLockHeld = false; return; }
     Promise.resolve(lockPromise).then(() => {
       // 取得完了時点で条件が崩れていたら即解除する。
-      if (!fullscreenControlActive() || document.fullscreenElement !== viewerPanel) {
+      if (!fullscreenControlActive() || !controlScopes.has("keyboard")
+        || document.fullscreenElement !== viewerPanel) {
         keyboardLockHeld = false;
         try { keyboard.unlock(); } catch {}
       }
-    }).catch(() => { keyboardLockHeld = false; });
+    }).catch(() => {
+      keyboardLockHeld = false;
+      // 無言で諦めない。Esc/Windowsキーが共有側へ行かないことを案内する。
+      const hint = $("fs-hint");
+      if (hint) hint.textContent = "このブラウザではKeyboard Lockを取得できませんでした。全画面中も操作はできますが、Esc・Windowsキーは共有側へ送られずローカルで効きます。全画面の終了はF11キーです。";
+    });
   } else if (!want && keyboardLockHeld) {
     keyboardLockHeld = false;
     try { keyboard.unlock(); } catch {}
@@ -119,7 +125,7 @@ function effectivePressedKeys() {
 let keySyncTimer = 0;
 function sendKeySync() {
   // 閲覧専用全画面ではkeysyncハートビートも止める（空集合の解放はreleaseAllInputsが直接送る）。
-  if (!controlGranted || fullscreenBlocksInput()) return;
+  if (!controlGranted || blackoutActive || fullscreenBlocksInput()) return;
   sendInput({ t: "keysync", codes: [...effectivePressedKeys()] });
 }
 function updateKeySource(source, code, down) {
@@ -160,6 +166,25 @@ function setStatus(message) {
   $("status").textContent = message;
 }
 
+// 文字入力は200文字チャンクで、受信側レート制限（200件/秒）に
+// 当たらないよう間隔を空けて送る。大量ペーストの中抜け防止。
+const textSendQueue = [];
+let textSendTimer = 0;
+function sendTextChunked(text) {
+  for (let offset = 0; offset < text.length; offset += 200) {
+    textSendQueue.push(text.slice(offset, offset + 200));
+  }
+  if (textSendTimer) return;
+  const pump = () => {
+    textSendTimer = 0;
+    const chunk = textSendQueue.shift();
+    if (chunk === undefined) return;
+    sendInput({ t: "text", s: chunk });
+    if (textSendQueue.length) textSendTimer = window.setTimeout(pump, 8);
+  };
+  pump();
+}
+
 function sendOnChannel(name, message) {
   const channel = connection?.channels.get(name);
   if (channel?.readyState === "open") channel.send(JSON.stringify(message));
@@ -180,6 +205,7 @@ function sendInput(message, channel = "reliable") {
   // 閲覧専用全画面（許可なし・モバイル）では新規入力を送らず解放系だけ通す。
   // PC＋許可の全画面操作モードでは通常通り送る。
   if (!shouldSendInputWhileBlocked(fullscreenBlocksInput(), message)) return;
+  if (message.t === "down" || message.t === "up") flushPendingMove();
   if (message.t === "down") heldButtons++;
   else if (message.t === "up") heldButtons = Math.max(0, heldButtons - 1);
   sendOnChannel(channel, message);
@@ -211,6 +237,11 @@ function releaseAllInputs() {
   for (const pointer of activePointers.values()) window.clearTimeout(pointer.timer);
   activePointers.clear();
   wheelCoalescer.clear();
+  pendingMovePoint = null;
+  if (moveFrameTimer) { cancelAnimationFrame(moveFrameTimer); moveFrameTimer = 0; }
+  textSendQueue.length = 0;
+  window.clearTimeout(textSendTimer);
+  textSendTimer = 0;
   if (!controlGranted) {
     latchedSpecialKeys.clear();
     pressedPhysicalKeys.clear();
@@ -479,11 +510,23 @@ function pointerPoint(event) {
 // wherever it currently is, never jumps to the touched spot.
 let cursorPoint = { x: 0.5, y: 0.5 };
 
+// moveはアニメーションフレーム単位で最新値だけ送る。高リフレッシュ
+// 環境でreliableチャネルとレート制限を圧迫しないため。
+let pendingMovePoint = null;
+let moveFrameTimer = 0;
+function flushPendingMove() {
+  if (moveFrameTimer) { cancelAnimationFrame(moveFrameTimer); moveFrameTimer = 0; }
+  if (!pendingMovePoint) return;
+  const point = pendingMovePoint;
+  pendingMovePoint = null;
+  if (heldButtons > 0) sendInput({ t: "move", ...point, seq: moveSequence++ });
+  else sendInput({ t: "move", ...point, seq: moveSequence++ }, "fast");
+}
 function sendMove(point) {
   if (!point) return;
   cursorPoint = { x: point.x, y: point.y };
-  if (heldButtons > 0) sendInput({ t: "move", ...point, seq: moveSequence++ });
-  else sendInput({ t: "move", ...point, seq: moveSequence++ }, "fast");
+  pendingMovePoint = { x: point.x, y: point.y };
+  if (!moveFrameTimer) moveFrameTimer = requestAnimationFrame(flushPendingMove);
 }
 
 function sendRelativeMove(dxPx, dyPx, referenceWidthPx) {
@@ -505,8 +548,9 @@ function sendClick(button, point) {
 function releasePointer(pointer) {
   if (pointer.timer) window.clearTimeout(pointer.timer);
   if (pointer.multiTouch) return;
-  if (pointer.button !== null && pointer.point) {
-    sendInput({ t: "up", btn: pointer.button, ...pointer.point });
+  if (pointer.buttons.size && pointer.point) {
+    for (const button of pointer.buttons) sendInput({ t: "up", btn: button, ...pointer.point });
+    pointer.buttons.clear();
   } else if (!pointer.moved && pointer.point) {
     sendClick(0, pointer.point);
   }
@@ -524,14 +568,28 @@ function installPointerControls() {
     };
   };
   pad.addEventListener("pointerdown", (event) => {
-    if (fullscreenActive || !controlGranted || !connection) return;
+    if (fullscreenActive || !controlGranted || !controlScopes.has("mouse") || !connection) return;
     const point = event.pointerType === "touch" ? { ...cursorPoint } : touchpadPoint(event);
     if (!point) return;
     event.preventDefault();
     pad.setPointerCapture?.(event.pointerId);
+    // 同一ポインタで複数ボタン同時押し: 既存ポインタにボタンを足す。
+    // 上書きすると先のボタンのupが送られず共有側に残留する。
+    const existing = activePointers.get(event.pointerId);
+    if (existing && event.pointerType !== "touch") {
+      if (event.button > 2) return;
+      event.preventDefault();
+      if (!existing.buttons.has(event.button)) {
+        existing.buttons.add(event.button);
+        existing.point = point;
+        sendInput({ t: "down", btn: event.button, ...point });
+      }
+      return;
+    }
+    if (event.pointerType !== "touch" && event.button > 2) return;
     const pointer = {
       x: event.clientX, y: event.clientY, startX: event.clientX, startY: event.clientY,
-      point, moved: false, multiTouch: false, button: null, timer: 0,
+      point, moved: false, multiTouch: false, buttons: new Set(), timer: 0,
     };
     activePointers.set(event.pointerId, pointer);
     if (event.pointerType === "touch") {
@@ -540,7 +598,7 @@ function installPointerControls() {
         // ボタンを押さないので、カーソル移動中に誤ってドラッグにならない。
         pointer.timer = setInputTimer(() => {
           if (!activePointers.has(event.pointerId) || pointer.moved) return;
-          pointer.button = 0;
+          pointer.buttons.add(0);
           sendInput({ t: "down", btn: 0, ...pointer.point });
           if (navigator.vibrate) navigator.vibrate(30);
         }, 450);
@@ -550,15 +608,15 @@ function installPointerControls() {
           window.clearTimeout(active.timer);
           active.timer = 0;
           active.multiTouch = true;
-          if (active.button !== null && active.point) {
-            sendInput({ t: "up", btn: active.button, ...active.point });
-            active.button = null;
+          if (active.buttons.size && active.point) {
+            for (const button of active.buttons) sendInput({ t: "up", btn: button, ...active.point });
+            active.buttons.clear();
           }
         }
       }
     } else {
-      pointer.button = event.button === 2 ? 2 : event.button === 1 ? 1 : 0;
-      sendInput({ t: "down", btn: pointer.button, ...point });
+      pointer.buttons.add(event.button);
+      sendInput({ t: "down", btn: event.button, ...point });
     }
   });
   pad.addEventListener("pointermove", (event) => {
@@ -610,6 +668,13 @@ function installPointerControls() {
       return;
     }
     event.preventDefault();
+    if (event.pointerType !== "touch" && event.type === "pointerup" && pointer.buttons.size > 1) {
+      // 複数ボタン同時押し中は離したボタンだけ解放し、残りは保持する。
+      if (pointer.buttons.delete(event.button) && pointer.point) {
+        sendInput({ t: "up", btn: event.button, ...pointer.point });
+      }
+      return;
+    }
     if (pointer.multiTouch && twoFingerTap && !twoFingerTap.scrolled
       && performance.now() - twoFingerTap.at < 300 && pointer.point) {
       sendClick(2, pointer.point);
@@ -622,8 +687,9 @@ function installPointerControls() {
   pad.addEventListener("pointerup", finish);
   pad.addEventListener("pointercancel", finish);
   pad.addEventListener("contextmenu", (event) => event.preventDefault());
+  pad.addEventListener("auxclick", (event) => event.preventDefault());
   pad.addEventListener("wheel", (event) => {
-    if (fullscreenActive || !controlGranted) return;
+    if (fullscreenActive || !controlGranted || !controlScopes.has("mouse")) return;
     const point = touchpadPoint(event);
     if (!point) return;
     event.preventDefault();
@@ -656,7 +722,11 @@ function setupDocumentKeyboard() {
     // ツールバーのボタンにフォーカスがある間はTab/Enter/SpaceをローカルUIに残す。
     if (!fullscreenControlActive() && event.target instanceof HTMLElement && event.target.tagName === "BUTTON"
       && ["Tab", "Enter", "Space"].includes(event.code)) return;
+    // keyboard scopeが無ければローカルに残す（Esc等を握り潰さない）。
+    if (!controlScopes.has("keyboard")) return;
     event.preventDefault();
+    // ブラックアウト中の押下は登録しない（終了後keysyncで復活させない）。
+    if (blackoutActive) return;
     // key repeat は再送しない（状態同期が押下維持を保証する）。
     if (!event.repeat) updateKeySource(pressedPhysicalKeys, event.code, true);
   });
@@ -675,10 +745,9 @@ function setupDocumentKeyboard() {
     if (fullscreenBlocksInput() || !controlGranted || !connection || (!fullscreenControlActive() && isFormTarget(event.target))) return;
     const text = event.clipboardData?.getData("text");
     if (!text) return;
+    if (!controlScopes.has("keyboard")) return;
     event.preventDefault();
-    for (let offset = 0; offset < text.length; offset += 200) {
-      sendInput({ t: "text", s: text.slice(offset, offset + 200) });
-    }
+    if (!blackoutActive) sendTextChunked(text);
   });
 }
 
@@ -686,7 +755,9 @@ function setupKeyboardInput() {
   const input = $("keyboard-input");
   input.addEventListener("keydown", (event) => {
     if (fullscreenBlocksInput() || event.isComposing || compositionActive || !controlGranted) return;
+    if (!controlScopes.has("keyboard")) return;
     event.preventDefault();
+    if (blackoutActive) return;
     if (!event.repeat) updateKeySource(pressedPhysicalKeys, event.code, true);
   });
   input.addEventListener("keyup", (event) => {
@@ -697,14 +768,14 @@ function setupKeyboardInput() {
   input.addEventListener("compositionstart", () => { compositionActive = true; });
   input.addEventListener("compositionend", (event) => {
     compositionActive = false;
-    if (!fullscreenBlocksInput() && controlGranted && event.data) sendInput({ t: "text", s: event.data.slice(0, 200) });
+    if (!fullscreenBlocksInput() && !blackoutActive && controlGranted && controlScopes.has("keyboard") && event.data) sendTextChunked(event.data);
     ignoreComposedInput = true;
     window.setTimeout(() => { ignoreComposedInput = false; }, 100);
     input.value = "";
   });
   input.addEventListener("input", () => {
-    if (fullscreenBlocksInput() || !controlGranted || compositionActive || ignoreComposedInput || !input.value) { input.value = ""; return; }
-    sendInput({ t: "text", s: input.value.slice(0, 200) });
+    if (fullscreenBlocksInput() || blackoutActive || !controlGranted || !controlScopes.has("keyboard") || compositionActive || ignoreComposedInput || !input.value) { input.value = ""; return; }
+    sendTextChunked(input.value);
     input.value = "";
   });
 }
@@ -725,7 +796,7 @@ function installScreenControls() {
   let startDistance = 0;
   let startScale = 1;
   let lastCenter = null;
-  let mouseButton = null;
+  const mouseButtons = new Set();
   let twoFingerTap = null;
 
   const distance = () => {
@@ -752,7 +823,7 @@ function installScreenControls() {
       const touch = {
         x: event.clientX, y: event.clientY,
         startX: event.clientX, startY: event.clientY,
-        point: { ...cursorPoint }, moved: false, button: null, timer: 0,
+        point: { ...cursorPoint }, moved: false, buttons: new Set(), timer: 0,
       };
       touches.set(event.pointerId, touch);
       if (touches.size === 2) {
@@ -763,27 +834,33 @@ function installScreenControls() {
         for (const item of touches.values()) {
           window.clearTimeout(item.timer);
           item.timer = 0;
-          if (item.button !== null && item.point) sendInput({ t: "up", btn: item.button, ...item.point });
-          item.button = null;
+          if (item.buttons.size && item.point) {
+            for (const button of item.buttons) sendInput({ t: "up", btn: button, ...item.point });
+            item.buttons.clear();
+          }
           item.moved = true;
         }
       } else if (controlGranted && touch.point) {
         touch.timer = setInputTimer(() => {
           if (!touches.has(event.pointerId) || touch.moved || touches.size !== 1) return;
-          touch.button = 0;
+          touch.buttons.add(0);
           sendInput({ t: "down", btn: 0, ...touch.point });
           if (navigator.vibrate) navigator.vibrate(30);
         }, 450);
       }
       return;
     }
-    if (!controlGranted) return;
+    if (!controlGranted || !controlScopes.has("mouse")) return;
+    // 戻る/進むボタン等（button 3以上）は左クリックに化けさせない。
+    if (event.button > 2) return;
     const point = pointerPoint(event);
     if (!point) return;
     event.preventDefault();
     try { viewport.setPointerCapture?.(event.pointerId); } catch {}
-    mouseButton = event.button === 2 ? 2 : event.button === 1 ? 1 : 0;
-    sendInput({ t: "down", btn: mouseButton, ...point });
+    if (!mouseButtons.has(event.button)) {
+      mouseButtons.add(event.button);
+      sendInput({ t: "down", btn: event.button, ...point });
+    }
   });
 
   viewport.addEventListener("pointermove", (event) => {
@@ -829,18 +906,22 @@ function installScreenControls() {
   const finish = (event) => {
     if (fullscreenBlocksInput() || (fullscreenActive && event.pointerType === "touch")) {
       // 閲覧専用全画面では突入時点で解放済み。クリック化せず後始末だけする。
-      mouseButton = null;
+      mouseButtons.clear();
       const touch = touches.get(event.pointerId);
       if (touch) window.clearTimeout(touch.timer);
       touches.delete(event.pointerId);
       return;
     }
     if (event.pointerType !== "touch") {
-      if (controlGranted && mouseButton !== null) {
-        const point = pointerPoint(event) || { x: 0.5, y: 0.5 };
-        sendInput({ t: "up", btn: mouseButton, ...point });
+      // 離したボタンだけ解放する（同時押しの残りは保持）。
+      // pointercancel時は全ボタン解放。黒帯で離したら現在位置で解放。
+      const point = pointerPoint(event) || { ...cursorPoint };
+      if (event.type === "pointercancel") {
+        if (controlGranted) for (const button of mouseButtons) sendInput({ t: "up", btn: button, ...point });
+        mouseButtons.clear();
+      } else if (mouseButtons.delete(event.button) && controlGranted) {
+        sendInput({ t: "up", btn: event.button, ...point });
       }
-      mouseButton = null;
       return;
     }
     const touch = touches.get(event.pointerId);
@@ -852,8 +933,9 @@ function installScreenControls() {
       twoFingerTap = null;
     }
     if (controlGranted && touches.size === 1 && touch.point) {
-      if (touch.button !== null) {
-        sendInput({ t: "up", btn: touch.button, ...touch.point });
+      if (touch.buttons.size) {
+        for (const button of touch.buttons) sendInput({ t: "up", btn: button, ...touch.point });
+        touch.buttons.clear();
       } else if (!touch.moved) {
         sendClick(0, touch.point);
       }
@@ -873,20 +955,21 @@ function installScreenControls() {
   });
   viewport.addEventListener("pointerleave", (event) => {
     if (event.pointerType === "touch") return;
-    if (controlGranted && mouseButton !== null) {
-      const point = pointerPoint(event) || { x: 0.5, y: 0.5 };
-      sendInput({ t: "up", btn: mouseButton, ...point });
+    if (controlGranted && mouseButtons.size) {
+      const point = pointerPoint(event) || { ...cursorPoint };
+      for (const button of mouseButtons) sendInput({ t: "up", btn: button, ...point });
     }
-    mouseButton = null;
+    mouseButtons.clear();
   });
   viewport.addEventListener("wheel", (event) => {
-    if (fullscreenBlocksInput() || !controlGranted) return;
+    if (fullscreenBlocksInput() || !controlGranted || !controlScopes.has("mouse")) return;
     const point = pointerPoint(event);
     if (!point) return;
     event.preventDefault();
     queueWheelEvent(event, point);
   }, { passive: false });
   viewport.addEventListener("contextmenu", (event) => event.preventDefault());
+  viewport.addEventListener("auxclick", (event) => event.preventDefault());
 }
 
 function setupViewerControls() {
@@ -894,7 +977,7 @@ function setupViewerControls() {
 
   for (const button of document.querySelectorAll(".special-key")) {
     button.addEventListener("click", () => {
-      if (fullscreenActive || !controlGranted) return;
+      if (fullscreenActive || blackoutActive || !controlGranted || !controlScopes.has("keyboard")) return;
       const code = button.dataset.code;
       if (button.dataset.mode === "tap") {
         if (!effectivePressedKeys().has(code)) {
@@ -1361,6 +1444,8 @@ if (/iPhone|iPad|iPod/.test(navigator.userAgent)
   $("fs-hint").textContent = "全画面中は閲覧専用です（操作は全画面を出てから）。終了はシステムジェスチャ、または標準コントロールで行ってください。";
 } else if (!hasFinePointer()) {
   $("fs-hint").textContent = "全画面中は閲覧専用です（操作は全画面を出てから）。終了はEscキー、またはOS／ブラウザーのシステムジェスチャで行ってください。";
+} else if (!navigator.keyboard?.lock) {
+  $("fs-hint").textContent = "PCで操作許可中は全画面でも操作できます。ただしこのブラウザはKeyboard Lock非対応のため、Esc・Windowsキーは共有側へ送られずローカルで効きます。全画面の終了はF11キーです。操作許可がない場合の全画面は閲覧専用です。";
 }
 $("keyboard-input").addEventListener("focus", () => { keyboardInputFocused = true; });
 $("keyboard-input").addEventListener("blur", (event) => {

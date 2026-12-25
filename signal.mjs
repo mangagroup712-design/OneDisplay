@@ -115,6 +115,19 @@ function closeRoom(code_) {
   }
   closePeer(room.host);
 }
+// 同期PBKDF2はイベントループを止め全ルームのheartbeatを遅らせるため非同期化。
+// 並行数にも上限を付け、未認証の連打でCPUを飽和させない。
+let pinWorkActive = 0;
+async function pinHash(pin, salt) {
+  if (pinWorkActive >= 8) return null;
+  pinWorkActive++;
+  try {
+    return await new Promise((resolve, reject) => {
+      crypto.pbkdf2(pin, salt, 100000, 32, "sha256", (err, key) =>
+        err ? reject(err) : resolve(key.toString("hex")));
+    });
+  } finally { pinWorkActive--; }
+}
 function limited(ip) {
   const f = fails.get(ip);
   return f && f.until > Date.now() && f.n >= 5;
@@ -188,9 +201,11 @@ export async function handleSignal(req, res) {
     do c = code(); while (rooms.has(c));
     const hostToken = rid(16);
     const pinSalt = pin ? rid(16) : "";
+    const pinDigest = pin ? await pinHash(pin, pinSalt) : "";
+    if (pin && pinDigest === null) return json(res, 503, { error: "混雑しています。しばらくしてからやり直してください" }), true;
     const room = {
       pinSalt,
-      pinHash: pin ? crypto.pbkdf2Sync(pin, pinSalt, 100000, 32, "sha256").toString("hex") : "",
+      pinHash: pinDigest,
       hostTokenHash: hash(hostToken),
       host: { queue: [], res: null, ka: null, timer: null, signalRate: null },
       viewers: new Map(), timer: null, ttlTimer: null, pinFailTotal: { n: 0, until: 0 },
@@ -204,8 +219,8 @@ export async function handleSignal(req, res) {
   }
 
   if (p === "/api/join" && req.method === "POST") {
-    const b = await readBody(req);
     if (!allowAttempt("join", ip, 30) || limited(ip)) return json(res, 429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" }), true;
+    const b = await readBody(req);
     const roomCode = typeof b.room === "string" ? b.room : "";
     if (!/^\d{6}$/.test(roomCode)) { fail(ip); return json(res, 404, { error: "部屋が見つかりません" }), true; }
     const room = rooms.get(roomCode);
@@ -214,7 +229,9 @@ export async function handleSignal(req, res) {
       return json(res, 429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" }), true;
     }
     const pin = typeof b.pin === "string" ? b.pin : "";
-    if (room.pinHash && !eq(room.pinHash, crypto.pbkdf2Sync(pin, room.pinSalt, 100000, 32, "sha256").toString("hex"))) {
+    const pinDigest = room.pinHash ? await pinHash(pin, room.pinSalt) : "";
+    if (room.pinHash && pinDigest === null) return json(res, 503, { error: "混雑しています。しばらくしてからやり直してください" }), true;
+    if (room.pinHash && !eq(room.pinHash, pinDigest)) {
       fail(ip);
       if (room.pinFailTotal.until <= Date.now()) room.pinFailTotal = { n: 1, until: Date.now() + 600000 };
       else room.pinFailTotal.n++;
@@ -237,12 +254,12 @@ export async function handleSignal(req, res) {
   }
 
   if (p === "/api/events" && req.method === "GET") {
+    if (!allowAttempt("events", ip, 120)) return json(res, 429, { error: "試行回数が多すぎます" }), true;
     const c = url.searchParams.get("room"), id = url.searchParams.get("id"), token = url.searchParams.get("token");
     const room = rooms.get(c);
     const peer = room && (id === "host" ? (eq(room.hostTokenHash, hash(token || "")) ? room.host : null)
       : room.viewers.get(id) && eq(room.viewers.get(id).tokenHash, hash(token || "")) ? room.viewers.get(id) : null);
     if (!peer) return json(res, 404, { error: "invalid" }), true;
-    if (!allowAttempt("events", ip, 120)) return json(res, 429, { error: "試行回数が多すぎます" }), true;
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive", "X-Accel-Buffering": "no" });
     res.write("retry: 1000\n\n");
     if (peer.ka) clearInterval(peer.ka);
@@ -251,7 +268,12 @@ export async function handleSignal(req, res) {
     if (peer.timer) { clearTimeout(peer.timer); peer.timer = null; }
     if (id === "host") clearTimeout(room.timer);
     for (const m of peer.queue.splice(0)) push(peer, m);
-    peer.ka = setInterval(() => { if (res.writableLength < 1_000_000) res.write(": ka\n\n"); }, 15000);
+    let stallCount = 0;
+    peer.ka = setInterval(() => {
+      if (res.writableLength < 1_000_000) { stallCount = 0; res.write(": ka\n\n"); }
+      // 受信が止まった滞留接続はゾンビ化させず切断する（close処理で枠解放）。
+      else if (++stallCount >= 4) res.destroy();
+    }, 15000);
     req.on("close", () => {
       if (peer.res !== res) return;
       if (peer.ka) clearInterval(peer.ka);
@@ -272,6 +294,7 @@ export async function handleSignal(req, res) {
   }
 
   if (p === "/api/signal" && req.method === "POST") {
+    if (!allowAttempt("signal", ip, 600)) return json(res, 429, { error: "送信回数が多すぎます" }), true;
     const b = await readBody(req);
     const room = rooms.get(b.room);
     if (!room) return json(res, 404, { error: "no room" }), true;
@@ -298,6 +321,7 @@ export async function handleSignal(req, res) {
   }
 
   if (p === "/api/close" && req.method === "POST") {
+    if (!allowAttempt("close", ip, 60)) return json(res, 429, { error: "試行回数が多すぎます" }), true;
     const b = await readBody(req);
     const room = rooms.get(b.room);
     const provided = hash(typeof b.token === "string" ? b.token : "");

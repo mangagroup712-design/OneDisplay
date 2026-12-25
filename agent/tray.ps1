@@ -27,7 +27,7 @@ $panic.Add_Click({
   $notify.ShowBalloonTip(3000, "OneDisplay", "緊急停止しました。すべての入力を解除しました。", [System.Windows.Forms.ToolTipIcon]::Warning)
 })
 $exit.Add_Click({
-  '{"enable":false,"panic":true}' | Set-Content -Encoding UTF8 -Path $controlFile
+  '{"enable":false,"panic":true,"exit":true}' | Set-Content -Encoding UTF8 -Path $controlFile
   $notify.Visible = $false
   [System.Windows.Forms.Application]::Exit()
 })

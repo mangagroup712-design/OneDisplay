@@ -21,7 +21,7 @@ test("fullscreen control only on PC with grant; otherwise view-only", () => {
   assert.match(joinJs, /shouldSendInputWhileBlocked\(blackoutActive, message\)/);
   assert.match(joinJs, /matchMedia\?\.\("\(hover: hover\) and \(pointer: fine\)"\)/);
   // keysync heartbeat and wheel follow the same blocked decision.
-  assert.match(joinJs, /if \(!controlGranted \|\| fullscreenBlocksInput\(\)\) return;\s*\n\s*sendInput\(\{ t: "keysync"/);
+  assert.match(joinJs, /if \(!controlGranted \|\| blackoutActive \|\| fullscreenBlocksInput\(\)\) return;\s*\n\s*sendInput\(\{ t: "keysync"/);
   assert.match(joinJs, /function queueWheel\(dx, dy, point\) \{\s*\n\s*if \(!controlGranted \|\| !point \|\| fullscreenBlocksInput\(\)\) return;/);
   // Touch stays view-only even in PC fullscreen control mode.
   assert.match(joinJs, /fullscreenActive && event\.pointerType === "touch"/);
@@ -96,7 +96,7 @@ test("fonts are Georgia headings and system sans body, no webfonts", () => {
 });
 
 test("service worker version bumped for the new shell", () => {
-  assert.match(sw, /const VERSION = "v44";/);
+  assert.match(sw, /const VERSION = "v45";/);
 });
 
 // --- Behavioural tests for the pure fullscreen decisions (not regex-only) ---
@@ -225,4 +225,24 @@ test("index-only layout overrides are scoped and home-actions is index-only", ()
   }
   const indexHtml = readFileSync(new URL("../index.html", import.meta.url), "utf8");
   assert.match(indexHtml, /home-actions/);
+});
+
+test("self-audit 2026-12-25: multi-button, aux buttons, blackout, lock keys", () => {
+  // H-1: buttons held in a Set, released individually.
+  assert.match(joinJs, /const mouseButtons = new Set\(\)/);
+  assert.match(joinJs, /mouseButtons\.delete\(event\.button\)/);
+  assert.match(joinJs, /existing\.buttons\.add\(event\.button\)/);
+  // H-2: back/forward buttons never become left click.
+  assert.match(joinJs, /if \(event\.button > 2\) return;/);
+  assert.match(joinJs, /addEventListener\("auxclick"/);
+  // M-3: keys pressed during blackout are not registered.
+  assert.match(joinJs, /if \(blackoutActive\) return;\s*\n\s*\/\/ key repeat/);
+  // M-1: lock list covers Win+V etc. but never F11.
+  for (const code of ["KeyV", "KeyX", "Space", "Enter", "KeyA", "Period"]) {
+    assert.ok(KEYBOARD_LOCK_KEYS.includes(code), code);
+  }
+  assert.ok(!KEYBOARD_LOCK_KEYS.includes("F11"));
+  // M-5: text is chunked with pacing, not truncated.
+  assert.match(joinJs, /function sendTextChunked\(text\)/);
+  assert.doesNotMatch(joinJs, /slice\(0, 200\)/);
 });

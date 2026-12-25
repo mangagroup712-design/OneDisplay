@@ -524,7 +524,7 @@ export class Room {
           previous.finish();
           try { previous.controller.close(); } catch {}
         }
-        const connection = { id: connectionId, controller, heartbeat: null, finish: finishStream };
+        const connection = { id: connectionId, controller, heartbeat: null, finish: finishStream, stallCount: 0 };
         this.connections.set(key, connection);
         controller.enqueue(encoder.encode("retry: 1000\n\n"));
         this.scheduleFlush(key, connectionId);
@@ -545,7 +545,12 @@ export class Room {
             return;
           }
           // 背圧中はheartbeatを積まない（キュー済みsignalを追い越さない）。
-          if (desiredSize <= 0) return;
+          // ただし背圧が続く滞留接続はゾンビ化させず切断する（約60秒）。
+          if (desiredSize <= 0) {
+            if (++connection.stallCount >= 4) queueDisconnect();
+            return;
+          }
+          connection.stallCount = 0;
           try {
             controller.enqueue(encoder.encode(": ka\n\n"));
           } catch {
@@ -556,6 +561,8 @@ export class Room {
         // 呼ばれず、キュー済みメッセージが接続直後に流れなくなる。
       },
       pull: () => {
+        const current = this.connections.get(key);
+        if (current?.id === connectionId) current.stallCount = 0;
         this.scheduleFlush(key, connectionId);
       },
       cancel: () => {
@@ -803,11 +810,12 @@ export class RateLimiter {
     const bucket = (request.headers.get("x-limit-bucket") || "host").slice(0, 32);
     const limit = Math.min(5000, Math.max(1, Number(request.headers.get("x-limit-count")) || 10));
     const ipKey = await digest(`${bucket}:${request.headers.get("x-client-ip") || "unknown"}`);
+    const peek = request.headers.get("x-limit-peek") === "1";
     if (this.opQueueLength >= maxRateQueue) {
       return json(429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" });
     }
     this.opQueueLength++;
-    const run = this.opQueue.then(() => this.check(bucket, limit, ipKey));
+    const run = this.opQueue.then(() => this.check(bucket, limit, ipKey, peek));
     this.opQueue = run.then(
       () => { this.opQueueLength--; },
       () => { this.opQueueLength--; },
@@ -815,7 +823,7 @@ export class RateLimiter {
     return run;
   }
 
-  async check(bucket, limit, ipKey) {
+  async check(bucket, limit, ipKey, peek = false) {
     const now = Date.now();
     const storageKey = `rates:${bucket}`;
     const rates = await this.state.storage.get(storageKey) || {};
@@ -837,6 +845,7 @@ export class RateLimiter {
       if (dirty) await this.state.storage.put(storageKey, rates);
       return json(429, { error: "試行回数が多すぎます。しばらくしてからやり直してください" });
     }
+    if (peek) return json(200, { ok: true });
     if (!current || current.until <= now) rates[ipKey] = { count: 1, until: now + 60_000 };
     else current.count++;
     await this.state.storage.put(storageKey, rates);
@@ -864,16 +873,25 @@ export default {
   },
 };
 
-async function checkRateLimit(env, request, bucket, count) {
+function clientIpKey(request) {
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  if (!ip.includes(":")) return ip;
+  // IPv6は/64単位で集約し、アドレス回転で制限を回避させない。
+  const head = ip.split("::")[0].split(":").filter(Boolean);
+  return `${head.slice(0, 4).join(":")}::/64`;
+}
+
+async function checkRateLimit(env, request, bucket, count, peek = false) {
   // バケットごとにDOを分割し、signalの滞留がhost/join等の判定を塞がない
   // ようにする。旧単一DOの記録は60秒ウィンドウのため移行不要で失効する。
   const limiter = env.LIMITERS.get(env.LIMITERS.idFromName(`rate-limits:${bucket}`));
   return limiter.fetch("https://rate-limit.internal/check", {
     method: "POST",
     headers: {
-      "x-client-ip": request.headers.get("CF-Connecting-IP") || "unknown",
+      "x-client-ip": clientIpKey(request),
       "x-limit-bucket": bucket,
       "x-limit-count": String(count),
+      ...(peek ? { "x-limit-peek": "1" } : {}),
     },
   });
 }
@@ -888,6 +906,16 @@ async function routeApi(request, url, env) {
   if (known[url.pathname] !== request.method) {
     return json(404, { error: "not found" });
   }
+  if (request.method === "POST") {
+    const type = String(request.headers.get("content-type") || "").split(";")[0].trim();
+    if (type !== "application/json") return json(415, { error: "application/json required" });
+    const origin = request.headers.get("origin");
+    if (origin) {
+      try {
+        if (new URL(origin).host !== url.host) return json(403, { error: "origin rejected" });
+      } catch { return json(403, { error: "origin rejected" }); }
+    }
+  }
   if (url.pathname === "/api/info") return json(200, { ips: [] });
   const rateRules = {
     "/api/room": ["room", 60],
@@ -900,6 +928,11 @@ async function routeApi(request, url, env) {
   if (rule) {
     const allowed = await checkRateLimit(env, request, rule[0], rule[1]);
     if (!allowed.ok) return allowed;
+  }
+  if (url.pathname === "/api/join") {
+    // 失敗だけを数えるバケット。存在しない部屋への走査を止める。
+    const failed = await checkRateLimit(env, request, "join-fail", 5, true);
+    if (!failed.ok) return failed;
   }
   if (url.pathname === "/api/host" && request.method === "POST") {
     const allowed = await checkRateLimit(env, request, "host", 10);
@@ -915,7 +948,7 @@ async function routeApi(request, url, env) {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "x-client-ip": request.headers.get("CF-Connecting-IP") || "unknown",
+          "x-client-ip": clientIpKey(request),
         },
         body: JSON.stringify({ room, pin }),
       });
@@ -931,6 +964,7 @@ async function routeApi(request, url, env) {
     : typeof body?.room === "string" ? body.room : "";
   if (!roomPattern.test(room)) {
     if (url.pathname === "/api/room") return json(200, { exists: false });
+    if (url.pathname === "/api/join") await checkRateLimit(env, request, "join-fail", 5);
     return json(404, { error: "部屋が見つかりません" });
   }
   const stub = env.ROOMS.get(env.ROOMS.idFromName(room));
@@ -938,11 +972,15 @@ async function routeApi(request, url, env) {
   headers.delete("content-length");
   headers.delete("content-encoding");
   headers.delete("host");
-  headers.set("x-client-ip", request.headers.get("CF-Connecting-IP") || "unknown");
+  headers.set("x-client-ip", clientIpKey(request));
   const target = new URL(url.pathname + url.search, "https://room.internal");
   const options = { method: request.method, headers };
   if (body !== null) options.body = JSON.stringify(body);
-  return stub.fetch(target.toString(), options);
+  const response = await stub.fetch(target.toString(), options);
+  if (url.pathname === "/api/join" && (response.status === 403 || response.status === 404)) {
+    await checkRateLimit(env, request, "join-fail", 5);
+  }
+  return response;
 }
 
 function addSecurityHeaders(response) {
